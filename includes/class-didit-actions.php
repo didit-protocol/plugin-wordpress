@@ -34,6 +34,7 @@ final class Didit_Verify_Actions
     add_action('woocommerce_before_order_object_save', [__CLASS__, 'gate_status_change'], 99, 1);
     add_action('woocommerce_after_order_object_save', [__CLASS__, 'note_gated'], 99, 1);
     add_action('woocommerce_order_status_changed', [__CLASS__, 'enforce_holds'], 21, 4);
+    add_action('shutdown', [__CLASS__, 'release_gate_locks']);
 
     // Both hooks fire only after WooCommerce's own order-detail checks passed: the classic
     // thank-you template and the block confirmation (Additional information block) run
@@ -403,9 +404,10 @@ final class Didit_Verify_Actions
       'fields' => 'ids',
       'number' => 0,
     ]);
-    // Versions before 0.4.0 did not mark their notes. Those are system notes (not added
-    // by a person) whose text starts with "Didit:", the untranslated prefix every one of
-    // them used; a merchant's own note never has WooCommerce as its author.
+    // Versions before 0.4.0 did not mark their notes. Those are system notes whose text
+    // starts with "Didit:", the untranslated prefix every one of them used. WooCommerce
+    // translates a system note's author name, so the author's email tells them apart: a
+    // note a person added carries that person's account email.
     $legacy = get_comments([
       'post_id' => $order_id,
       'type' => 'order_note',
@@ -428,11 +430,14 @@ final class Didit_Verify_Actions
     return $deleted;
   }
 
-  /** An unmarked note an earlier version of the plugin added. */
+  /** An unmarked note an earlier version of the plugin added: "Didit:" text, not written by a user. */
   public static function is_legacy_note($note): bool
   {
-    return 'WooCommerce' === (string) ($note->comment_author ?? '')
-      && 0 === strpos((string) ($note->comment_content ?? ''), 'Didit:');
+    if (0 !== strpos((string) ($note->comment_content ?? ''), 'Didit:')) {
+      return false;
+    }
+    $email = trim((string) ($note->comment_author_email ?? ''));
+    return '' === $email || !function_exists('get_user_by') || !get_user_by('email', $email);
   }
 
   /** Each reason has its own meta key, so two checks saving the order never overwrite each other's reason. */
@@ -446,17 +451,46 @@ final class Didit_Verify_Actions
   {
     $legacy = $order->get_meta(self::HOLD_REASONS);
     $legacy = is_array($legacy) ? $legacy : [];
+    if (self::is_legacy_identity_hold($order)) {
+      $legacy[] = 'identity';
+    }
     return array_values(array_filter(self::REASONS, function ($reason) use ($order, $legacy) {
       return '' !== (string) $order->get_meta(self::hold_key($reason)) || in_array($reason, $legacy, true);
     }));
   }
 
-  /** Callers save the order. $state is 'yes', or for AML 'pending' (screening running) or 'flagged'. */
-  public static function add_hold_reason($order, string $reason, string $state = 'yes')
+  /**
+   * An order 0.3.x held for identity verification. That version recorded only
+   * `_didit_held` (every hold since 0.4.0 also records the status to return to), so the
+   * hold stands for identity until the order's own session is approved or the store
+   * releases it.
+   */
+  private static function is_legacy_identity_hold($order): bool
   {
-    if (in_array($reason, self::REASONS, true) && $state !== (string) $order->get_meta(self::hold_key($reason))) {
+    if ('yes' !== $order->get_meta('_didit_held') || '' !== (string) $order->get_meta('_didit_held_from')
+      || '' !== (string) $order->get_meta('_didit_hold_released')) {
+      return false;
+    }
+    $confirmed = (string) $order->get_meta('_didit_confirmed_session_id');
+    $approved = '' !== $confirmed && $confirmed === (string) $order->get_meta('_didit_session_id')
+      && 'Approved' === (string) $order->get_meta('_didit_status');
+    return !$approved;
+  }
+
+  /**
+   * Callers save the order. $state is 'yes', or for AML 'pending' (screening running) or
+   * 'flagged'. Returns false, and adds nothing, once the store released Didit's hold on
+   * the order: "Release Didit hold" is final for every check, including late results.
+   */
+  public static function add_hold_reason($order, string $reason, string $state = 'yes'): bool
+  {
+    if (!in_array($reason, self::REASONS, true) || '' !== (string) $order->get_meta('_didit_hold_released')) {
+      return false;
+    }
+    if ($state !== (string) $order->get_meta(self::hold_key($reason))) {
       $order->update_meta_data(self::hold_key($reason), $state);
     }
+    return true;
   }
 
   /** Callers save the order. */
@@ -479,11 +513,24 @@ final class Didit_Verify_Actions
   /** Put the order on hold for its outstanding reasons, remembering the status to return to. */
   private static function hold($order, string $from)
   {
-    $order->update_meta_data('_didit_held', 'yes');
-    $order->update_meta_data('_didit_held_from', in_array($from, ['processing', 'completed'], true) ? $from : 'processing');
+    self::mark_held($order, $from);
     $order->save();
     $order->update_status('on-hold');
     self::note_held($order);
+  }
+
+  /**
+   * Record that Didit holds the order and the status to return to. A 0.3.x identity hold
+   * becomes an explicit identity reason first, since recording the status to return to
+   * is what tells a 0.4.0 hold apart from a 0.3.x one. Callers save.
+   */
+  private static function mark_held($order, string $to)
+  {
+    if (self::is_legacy_identity_hold($order)) {
+      $order->update_meta_data(self::hold_key('identity'), 'yes');
+    }
+    $order->update_meta_data('_didit_held', 'yes');
+    $order->update_meta_data('_didit_held_from', in_array($to, ['processing', 'completed'], true) ? $to : 'processing');
   }
 
   private static function note_held($order)
@@ -503,46 +550,51 @@ final class Didit_Verify_Actions
     }, $reasons);
   }
 
-  /** Set while Didit itself moves an order out of on-hold, so the status gate lets it through. */
-  private static $releasing = false;
+  /**
+   * The order Didit itself is moving out of on-hold (0: none), so the status gate lets
+   * that one order through. Any other order saved meanwhile is still gated.
+   */
+  private static $releasing = 0;
 
   /**
    * Release an order Didit put on hold, but only once no reason is outstanding. The
-   * decision is taken under a per-order lock against the order as stored now, so two
+   * decision is taken under the order's lock against the order as stored now, so two
    * checks finishing together cannot both release, or release over a new reason.
    * Returns true when the order was released.
    */
   public static function release_hold($order, string $note): bool
   {
-    $lock = 'didit_hold_lock_' . (int) $order->get_id();
-    $token = Didit_Verify_Lock::acquire($lock, 30);
-    if ('' === $token) {
+    $order_id = (int) $order->get_id();
+    return (bool) Didit_Verify_Lock::with(self::order_lock($order_id), function () use ($order, $order_id, $note) {
+      $order = self::fresh_order($order_id) ?: $order;
+      if ('yes' === $order->get_meta('_didit_held') && $order->has_status('on-hold') && !self::hold_reasons($order)) {
+        return self::move_out_of_hold($order, $note);
+      }
       return false;
-    }
-    $fresh = function_exists('wc_get_order') ? wc_get_order($order->get_id()) : null;
-    $order = $fresh ?: $order;
-    $released = false;
-    if ('yes' === $order->get_meta('_didit_held') && $order->has_status('on-hold') && !self::hold_reasons($order)) {
-      $released = self::move_out_of_hold($order, $note);
-    }
-    Didit_Verify_Lock::release($lock, $token);
-    return $released;
+    }, false);
   }
 
+  /** Called with the order lock held. */
   private static function move_out_of_hold($order, string $note): bool
   {
     $to = (string) $order->get_meta('_didit_held_from') ?: 'processing';
     $order->delete_meta_data('_didit_held');
     $order->delete_meta_data('_didit_held_from');
     $order->save();
-    self::$releasing = true;
+    $previous = self::$releasing;
+    self::$releasing = (int) $order->get_id();
     try {
       $order->update_status($to);
     } finally {
-      self::$releasing = false;
+      self::$releasing = $previous;
     }
     self::add_result_note($order, $note);
     return true;
+  }
+
+  private static function is_releasing($order): bool
+  {
+    return 0 !== self::$releasing && self::$releasing === (int) $order->get_id();
   }
 
   /**
@@ -554,7 +606,17 @@ final class Didit_Verify_Actions
     if (!is_object($order) || !current_user_can('edit_shop_orders')) {
       return;
     }
-    $reasons = self::hold_reasons($order);
+    $order_id = (int) $order->get_id();
+    Didit_Verify_Lock::with(self::order_lock($order_id), function () use ($order) {
+      self::release_by_store($order);
+    }, null, 200);
+  }
+
+  /** Called with the order lock held. */
+  private static function release_by_store($order)
+  {
+    // Reasons another request recorded since the order screen was loaded are released too.
+    $reasons = self::current_reasons($order);
     foreach (self::REASONS as $reason) {
       self::remove_hold_reason($order, $reason);
     }
@@ -579,11 +641,10 @@ final class Didit_Verify_Actions
   public static function payment_complete_status($status, $order_id = 0, $order = null)
   {
     $order = is_object($order) ? $order : (function_exists('wc_get_order') ? wc_get_order($order_id) : null);
-    if (!$order || !in_array($status, ['processing', 'completed'], true) || !self::hold_reasons($order)) {
+    if (!$order || !in_array($status, ['processing', 'completed'], true) || !self::current_reasons($order)) {
       return $status;
     }
-    $order->update_meta_data('_didit_held', 'yes');
-    $order->update_meta_data('_didit_held_from', $status);
+    self::mark_held($order, (string) $status);
     return 'on-hold';
   }
 
@@ -595,18 +656,27 @@ final class Didit_Verify_Actions
    */
   public static function gate_status_change($order)
   {
-    if (self::$releasing || !is_object($order) || !is_callable([$order, 'get_changes']) || !is_callable([$order, 'get_data'])) {
+    if (!is_object($order) || self::is_releasing($order) || !is_callable([$order, 'get_changes']) || !is_callable([$order, 'get_data'])) {
       return;
     }
     $changes = $order->get_changes();
     $to = isset($changes['status']) ? (string) $changes['status'] : '';
-    if (!in_array($to, ['processing', 'completed'], true) || !self::hold_reasons($order)) {
+    if (!in_array($to, ['processing', 'completed'], true)) {
+      return;
+    }
+    // The order's lock is held from here until the save is written (note_gated), so a
+    // screening or identity result recording a reason either lands before this check
+    // and is seen, or after the order is stored as processing and holds it itself.
+    $order_id = (int) $order->get_id();
+    if ($order_id > 0 && !isset(self::$gate_locks[$order_id]) && Didit_Verify_Lock::enter(self::order_lock($order_id))) {
+      self::$gate_locks[$order_id] = true;
+    }
+    if (!self::current_reasons($order)) {
       return;
     }
     $data = $order->get_data();
     $from = (string) ($data['status'] ?? '');
-    $order->update_meta_data('_didit_held', 'yes');
-    $order->update_meta_data('_didit_held_from', $to);
+    self::mark_held($order, $to);
     $order->set_status('on-hold');
     if ('on-hold' === $from) {
       // Already on hold: drop the on-hold to on-hold transition so WooCommerce does not
@@ -619,11 +689,31 @@ final class Didit_Verify_Actions
   /** Orders the gate kept on hold during this request; a note is added after the save. */
   private static $gated = [];
 
+  /** Orders whose lock the gate took before a save; released once the save is written. */
+  private static $gate_locks = [];
+
   public static function note_gated($order)
   {
-    if (is_object($order) && isset(self::$gated[(int) $order->get_id()])) {
-      unset(self::$gated[(int) $order->get_id()]);
+    if (!is_object($order)) {
+      return;
+    }
+    $order_id = (int) $order->get_id();
+    if (isset(self::$gated[$order_id])) {
+      unset(self::$gated[$order_id]);
       self::note_held($order);
+    }
+    if (isset(self::$gate_locks[$order_id])) {
+      unset(self::$gate_locks[$order_id]);
+      Didit_Verify_Lock::leave(self::order_lock($order_id));
+    }
+  }
+
+  /** A save that failed after the gate took the lock must not keep it until it expires. */
+  public static function release_gate_locks()
+  {
+    foreach (array_keys(self::$gate_locks) as $order_id) {
+      unset(self::$gate_locks[$order_id]);
+      Didit_Verify_Lock::leave(self::order_lock((int) $order_id));
     }
   }
 
@@ -650,14 +740,18 @@ final class Didit_Verify_Actions
   {
     static $busy = false;
     $order = is_object($order) ? $order : (function_exists('wc_get_order') ? wc_get_order($order_id) : null);
-    if ($busy || self::$releasing || !$order) {
+    if ($busy || !$order || self::is_releasing($order)) {
       return;
     }
-    if (!in_array($to, ['processing', 'completed'], true) || !$order->has_status($to) || !self::hold_reasons($order)) {
+    if (!in_array($to, ['processing', 'completed'], true) || !$order->has_status($to)) {
       return;
     }
     $busy = true;
-    self::hold($order, (string) $to);
+    Didit_Verify_Lock::with(self::order_lock((int) $order->get_id()), function () use ($order, $to) {
+      if (self::current_reasons($order)) {
+        self::hold($order, (string) $to);
+      }
+    });
     $busy = false;
   }
 
