@@ -116,8 +116,17 @@ class Didit_Verify_Lock
   {
     global $wpdb;
     if (self::has_db() && method_exists($wpdb, 'get_var')) {
+      // Drop the request's cached copy (and a cached "does not exist"), so the
+      // update_option() that follows compares against the stored value, not a stale one.
       if (function_exists('wp_cache_delete')) {
         wp_cache_delete($name, 'options');
+      }
+      if (function_exists('wp_cache_get') && function_exists('wp_cache_set')) {
+        $missing = wp_cache_get('notoptions', 'options');
+        if (is_array($missing) && isset($missing[$name])) {
+          unset($missing[$name]);
+          wp_cache_set('notoptions', $missing, 'options');
+        }
       }
       // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- the point is to bypass the request's option cache.
       $raw = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name));
