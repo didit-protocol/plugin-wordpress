@@ -96,7 +96,7 @@ Mark products as **Age-restricted** in Product data > Advanced, or choose whole 
 
 = How does AML screening at checkout work? =
 
-When it is on and an order reaches the amount you set, the plugin screens the billing name in the background and shows the result and any hits on the order. You can keep screened customers under ongoing monitoring and put orders that need review on hold. Admins can run the screening again from the order actions.
+It is off by default, and each screening is billed to your Didit account. When it is on and an order reaches the amount you set, the plugin screens the billing name in the background and shows the result and any hits on the order. You can keep screened customers under ongoing monitoring and put orders that need review on hold. Admins can run the screening again from the order actions.
 
 = Can business customers verify their company? =
 
@@ -108,7 +108,7 @@ Turn on Authentication for your application in the Didit Console, register the r
 
 = What happens to personal data when I delete it? =
 
-The WordPress personal data eraser (Tools > Erase Personal Data) deletes the person's Didit results, status and sign-in link from your site. Uninstalling the plugin deletes all of its settings and every Didit result stored on users and orders. Verification data held by Didit is deleted from the Didit Console.
+The WordPress personal data eraser (Tools > Erase Personal Data) deletes the person's verifications, AML screenings and phone and email checks at Didit through the API, then their Didit results, status and sign-in link from your site, guest orders included. Uninstalling the plugin deletes all of its settings and every Didit result stored on users and orders.
 
 = Can I try it without real customers? =
 
@@ -153,7 +153,7 @@ When the camera cannot start inside a frame, for example the liveness step on so
 * New: optional AML screening of the billing name above an order amount, with ongoing monitoring and order hold, and an order action to run it again.
 * New: optional phone and email verification of the order contact with one-time codes.
 * New: optional Sign in with Didit on the WordPress login page.
-* New: the WordPress personal data eraser removes a person's Didit results, and uninstalling removes every result stored on users and orders.
+* New: the WordPress personal data eraser deletes a person's verifications and checks at Didit and every Didit result on your site, and uninstalling removes every result stored on users and orders.
 * Releases are published to WordPress.org automatically from GitHub.
 
 
@@ -226,7 +226,7 @@ When the camera cannot start inside a frame, for example the liveness step on so
 = 0.1.1 =
 * Bundle SDK JavaScript locally instead of loading from CDN.
 * Add third-party service disclosure (Didit Terms of Use and Privacy Policy).
-* Add all 49 supported languages to the language selector.
+* Add every supported language to the language selector.
 * Fix Plugin Check (PCP) errors: output escaping, translators comment, variable prefixes.
 * Wrap debug logging behind WP_DEBUG flag.
 
@@ -239,11 +239,11 @@ When the camera cannot start inside a frame, for example the liveness step on so
 * Verification status shortcode `[didit_status]`.
 * Verification status saved to WordPress user meta.
 * Verification column in admin Users list.
-* WooCommerce checkout integration with 4 position options and billing data forwarding.
+* WooCommerce checkout integration with a choice of positions and billing data forwarding.
 * Dynamic vendor data (User ID, email, custom prefix, or none).
 * PHP action hooks and `didit_sdk_url` filter for developer extensibility.
-* 6-layer security model for API session creation.
-* 49 language options for the verification UI.
+* Layered security checks for API session creation.
+* Language options for the verification UI.
 
 == Upgrade Notice ==
 
@@ -274,7 +274,7 @@ SDK updated to 0.1.8. Improved support for Woocommerce block based checkout on n
 SDK updated to 0.1.6, source code documented, admin scripts properly enqueued.
 
 = 0.1.1 =
-SDK bundled locally, third-party disclosure, all 49 languages, Plugin Check compliance.
+SDK bundled locally, third-party disclosure, every supported language, Plugin Check compliance.
 
 = 0.1.0 =
 First release.

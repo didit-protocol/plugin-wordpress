@@ -175,3 +175,14 @@ if (!function_exists('as_unschedule_all_actions')) {
 if (!function_exists('delete_metadata')) {
   function delete_metadata($type, $id, $key, $value = '', $all = false) { $GLOBALS['didit_test_deleted_metadata'][] = [$type, $key]; return true; }
 }
+
+// DELETE calls to Didit (personal-data erasure). Tests may set a callable in
+// $GLOBALS['didit_test_request_response']; by default Didit answers 200.
+$GLOBALS['didit_test_requests'] = [];
+if (!function_exists('wp_remote_request')) {
+  function wp_remote_request($url, $args = []) {
+    $GLOBALS['didit_test_requests'][] = ['url' => $url, 'args' => $args];
+    $handler = $GLOBALS['didit_test_request_response'] ?? null;
+    return is_callable($handler) ? $handler($url, $args) : ['response' => ['code' => 200], 'body' => '{}'];
+  }
+}

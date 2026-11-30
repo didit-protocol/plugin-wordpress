@@ -13,11 +13,12 @@ if (!defined('ABSPATH')) {
 class Didit_Verify_Lock
 {
   /**
-   * Returns the holder's token, or '' when the lock stayed busy for about one second.
+   * Returns the holder's token, or '' when the lock stayed busy for $attempts tries of
+   * 50 ms (about one second by default).
    */
-  public static function acquire(string $name, int $ttl = 30): string
+  public static function acquire(string $name, int $ttl = 30, int $attempts = 20): string
   {
-    for ($i = 0; $i < 20; $i++) {
+    for ($i = 0; $i < max(1, $attempts); $i++) {
       $token = bin2hex(random_bytes(10));
       $value = (time() + $ttl) . '|' . $token;
       if (self::insert($name, $value)) {
@@ -53,6 +54,85 @@ class Didit_Verify_Lock
     }
     delete_option($name);
     return true;
+  }
+
+  /** Locks this request holds through enter(): name => [token, depth]. */
+  private static $held = [];
+
+  /**
+   * Take a lock this request may already hold (re-entrant): a writer that already holds
+   * an order's lock can save that order, which runs the status gate that takes it too.
+   */
+  public static function enter(string $name, int $ttl = 30, int $attempts = 20): bool
+  {
+    if (isset(self::$held[$name])) {
+      self::$held[$name][1]++;
+      return true;
+    }
+    $token = self::acquire($name, $ttl, $attempts);
+    if ('' === $token) {
+      return false;
+    }
+    self::$held[$name] = [$token, 1];
+    return true;
+  }
+
+  public static function leave(string $name)
+  {
+    if (!isset(self::$held[$name])) {
+      return;
+    }
+    if (--self::$held[$name][1] > 0) {
+      return;
+    }
+    $token = self::$held[$name][0];
+    unset(self::$held[$name]);
+    self::release($name, $token);
+  }
+
+  public static function holds(string $name): bool
+  {
+    return isset(self::$held[$name]);
+  }
+
+  /**
+   * Run $work while holding the lock. Returns $busy without running it when the lock
+   * stayed busy.
+   */
+  public static function with(string $name, callable $work, $busy = null, int $attempts = 20)
+  {
+    if (!self::enter($name, 30, $attempts)) {
+      return $busy;
+    }
+    try {
+      return $work();
+    } finally {
+      self::leave($name);
+    }
+  }
+
+  /** Read an option row from the database, past any cache this request filled earlier. */
+  public static function read_fresh_option(string $name)
+  {
+    global $wpdb;
+    if (self::has_db() && method_exists($wpdb, 'get_var')) {
+      // Drop the request's cached copy (and a cached "does not exist"), so the
+      // update_option() that follows compares against the stored value, not a stale one.
+      if (function_exists('wp_cache_delete')) {
+        wp_cache_delete($name, 'options');
+      }
+      if (function_exists('wp_cache_get') && function_exists('wp_cache_set')) {
+        $missing = wp_cache_get('notoptions', 'options');
+        if (is_array($missing) && isset($missing[$name])) {
+          unset($missing[$name]);
+          wp_cache_set('notoptions', $missing, 'options');
+        }
+      }
+      // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- the point is to bypass the request's option cache.
+      $raw = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name));
+      return null === $raw ? false : maybe_unserialize($raw);
+    }
+    return get_option($name, false);
   }
 
   private static function has_db(): bool

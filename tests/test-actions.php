@@ -249,6 +249,7 @@ check(['aml'] === Didit_Verify_Actions::hold_reasons($legacy), 'reasons recorded
 $locked = new Didit_Test_Noted_Order(74);
 $locked->status = 'on-hold';
 $locked->meta['_didit_held'] = 'yes';
+$locked->meta['_didit_held_from'] = 'processing';
 $opts['didit_hold_lock_74'] = (time() + 30) . '|other-request';
 check(false === Didit_Verify_Actions::release_hold($locked, 'x') && 'on-hold' === $locked->status, 'a release waits for the per-order lock another check holds');
 unset($opts['didit_hold_lock_74']);

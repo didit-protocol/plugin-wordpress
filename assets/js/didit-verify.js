@@ -367,9 +367,30 @@
     btn.textContent = btn.dataset.text || "Verify Identity";
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", resumeReturnedSession);
-  } else {
+  // A checkout the server already shows as verified (this browser's approved checkout
+  // session, for example after a second hosted redirect for registration reloaded the
+  // page) hands its session to the classic field and the block checkout's data.
+  function restoreVerifiedCheckout() {
+    var buttons = document.querySelectorAll(".didit-verify-btn");
+    for (var i = 0; i < buttons.length; i++) {
+      var btn = buttons[i];
+      var id = btn.dataset.sessionId || "";
+      if (btn.dataset.placement === "checkout" && btn.classList.contains("didit-verified") && UUID.test(id)) {
+        setCheckoutSession(id);
+      }
+    }
+  }
+
+  function onReady() {
+    restoreVerifiedCheckout();
     resumeReturnedSession();
   }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", onReady);
+  } else {
+    onReady();
+  }
+  // The block checkout's data store can register after this script runs.
+  if (window.addEventListener) window.addEventListener("load", restoreVerifiedCheckout);
 })();

@@ -143,8 +143,11 @@ check(is_wp_error($result) && [] === $GLOBALS['didit_test_auth_cookies'], 'a use
 $GLOBALS['didit_test_filters']['wp_authenticate_user'] = function ($user, $password) {
   return 7 === $user->ID ? new WP_Error('pending_approval') : $user;
 };
+$GLOBALS['didit_test_actions'] = [];
 $result = Didit_Verify_Sign_In::log_in($GLOBALS['didit_test_wp_users'][7]);
 check(is_wp_error($result) && 'not_allowed' === $result->get_error_code() && [] === $GLOBALS['didit_test_auth_cookies'], 'a login denied by wp_authenticate_user sets no cookie');
+$fired = array_column($GLOBALS['didit_test_actions'], 0);
+check(in_array('wp_login_failed', $fired, true) && !in_array('wp_login', $fired, true), 'a refused sign-in fires wp_login_failed, as a refused password login does, and never wp_login');
 unset($GLOBALS['didit_test_filters']['wp_authenticate_user']);
 $GLOBALS['didit_test_filters']['authenticate'] = function ($user, $login, $password) {
   return 'sam' === $login ? new WP_Error('account_suspended') : $user;
@@ -155,8 +158,12 @@ $GLOBALS['didit_test_filters']['authenticate'] = function ($user, $login, $passw
 $result = Didit_Verify_Sign_In::log_in($GLOBALS['didit_test_wp_users'][7]);
 check(is_wp_error($result) && [] === $GLOBALS['didit_test_auth_cookies'], 'an authenticate filter that drops the user sets no cookie');
 unset($GLOBALS['didit_test_filters']['authenticate']);
+$GLOBALS['didit_test_actions'] = [];
 $user = Didit_Verify_Sign_In::log_in($GLOBALS['didit_test_wp_users'][7]);
 check(is_object($user) && [7] === $GLOBALS['didit_test_auth_cookies'] && 7 === get_current_user_id(), 'an allowed account receives the login cookie');
+$login = array_values(array_filter($GLOBALS['didit_test_actions'], function ($a) { return 'wp_login' === $a[0]; }));
+check(1 === count($login) && 'sam' === $login[0][1] && 7 === $login[0][2]->ID && !in_array('wp_login_failed', array_column($GLOBALS['didit_test_actions'], 0), true),
+  'an allowed sign-in fires the normal wp_login action with the login name and user');
 $GLOBALS['didit_test_auth_cookies'] = [];
 $GLOBALS['didit_test_multisite'] = false;
 $GLOBALS['didit_test_blog_id'] = 1;
