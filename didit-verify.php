@@ -936,8 +936,11 @@ final class Didit_Verify
       return true;
     }
 
+    // Guest checkout is allowed only for the checkout verification itself: a cart that
+    // needs checking says nothing about the visitor's other placements.
+    $placement = is_array($placement_input) && is_string($placement_input['placement'] ?? null) ? $placement_input['placement'] : '';
     if (get_option('didit_require_login', true) && !is_user_logged_in()
-      && !('checkout' === $this->wc_mode() && $this->wc_cart_requires_verification())
+      && !('checkout' === $placement && 'checkout' === $this->wc_mode() && $this->wc_cart_requires_verification())
       && !Didit_Verify_Placements::guest_may_start($placement_input)) {
       return new WP_Error('rest_forbidden', __('You must be logged in to start verification.', 'didit-verify'), ['status' => 401]);
     }
@@ -1326,7 +1329,26 @@ final class Didit_Verify
 
   public function store_session($session_id, array $record)
   {
+    // The ID itself is kept so the personal-data eraser can delete the session at Didit.
+    $record['session_id'] = (string) $session_id;
     update_option($this->session_key($session_id), $record, false);
+  }
+
+  /** The record as stored now, past any copy this request cached before taking the lock. */
+  private function fresh_session($session_id)
+  {
+    return $this->valid_session_id($session_id) ? Didit_Verify_Lock::read_fresh_option($this->session_key($session_id)) : false;
+  }
+
+  /** The per-session lock that serializes confirmations, webhooks and erasure. */
+  public function session_lock($session_id): string
+  {
+    return $this->session_lock_for_hash(hash('sha256', (string) $session_id));
+  }
+
+  private function session_lock_for_hash(string $session_hash): string
+  {
+    return 'didit_session_lock_' . substr($session_hash, 0, 32);
   }
 
   public function resume_key(string $owner): string
@@ -1526,28 +1548,28 @@ final class Didit_Verify
    */
   public function apply_confirmed_status($session_id, array $record, string $status, int $timestamp, $report = null): bool
   {
-    $lock = 'didit_session_lock_' . substr(hash('sha256', (string) $session_id), 0, 32);
-    $token = Didit_Verify_Lock::acquire($lock, 30);
-    if ('' === $token) {
-      return false;
-    }
-    $this->apply_status_locked((string) $session_id, $record, $status, $timestamp, $report);
-    Didit_Verify_Lock::release($lock, $token);
-    return true;
+    return (bool) Didit_Verify_Lock::with($this->session_lock($session_id), function () use ($session_id, $record, $status, $timestamp, $report) {
+      $this->apply_status_locked((string) $session_id, $record, $status, $timestamp, $report);
+      return true;
+    }, false);
   }
 
   private function apply_status_locked(string $session_id, array $record, string $status, int $timestamp, $report)
   {
-    $stored = $this->stored_session($session_id);
-    if (is_array($stored)) {
-      // Facts the caller just read from the decision join the stored record.
-      foreach (['workflow_id', 'session_kind', 'workflow_lookup_at'] as $fact) {
-        if (!empty($record[$fact])) {
-          $stored[$fact] = $record[$fact];
-        }
-      }
-      $record = $stored;
+    // Read from the database, not from the copy this request may have cached before the
+    // lock: otherwise two requests both see the old status and both fire completion.
+    $stored = $this->fresh_session($session_id);
+    if (!is_array($stored)) {
+      // Erased while the decision was being read: nothing is written back.
+      return;
     }
+    // Facts the caller just read from the decision join the stored record.
+    foreach (['workflow_id', 'session_kind', 'workflow_lookup_at'] as $fact) {
+      if (!empty($record[$fact])) {
+        $stored[$fact] = $record[$fact];
+      }
+    }
+    $record = $stored;
     $previous = (int) ($record['event_timestamp'] ?? 0);
     if ($timestamp < $previous) {
       return;
@@ -1605,14 +1627,19 @@ final class Didit_Verify
       $this->update_visitor_approval($record['owner'], $this->record_workflow($record), $session_id, $grant_status);
     }
     if (!empty($record['order_id']) && function_exists('wc_get_order')) {
-      $order = wc_get_order($record['order_id']);
-      if ($order && (string) $order->get_meta('_didit_session_id') === $session_id) {
-        if (is_array($report)) {
-          $order->update_meta_data(Didit_Verify_Report::META, $report);
-          $order->save();
+      // Under the order's lock and against the order as stored now: an order whose Didit
+      // data was erased no longer names this session and gets nothing back.
+      $order_id = (int) $record['order_id'];
+      Didit_Verify_Lock::with(Didit_Verify_Actions::order_lock($order_id), function () use ($order_id, $session_id, $report, $grant_status) {
+        $order = Didit_Verify_Actions::fresh_order($order_id);
+        if ($order && (string) $order->get_meta('_didit_session_id') === $session_id) {
+          if (is_array($report)) {
+            $order->update_meta_data(Didit_Verify_Report::META, $report);
+            $order->save();
+          }
+          $this->wc_apply_verification_to_order($order, $grant_status, 'verified-server');
         }
-        $this->wc_apply_verification_to_order($order, $grant_status, 'verified-server');
-      }
+      }, null, 200);
     }
     if ($transition && in_array($grant_status, ['Approved', 'Declined'], true)) {
       do_action('didit_verification_completed', $user_id, $session_id, $grant_status);

@@ -177,12 +177,18 @@ final class Didit_Verify_Actions
     }
     if (!$manual && (!get_option('didit_aml_enabled', false)
       || (float) $order->get_total() < (float) get_option('didit_aml_threshold', 0))) {
-      $order->add_order_note(__('Didit: automatic AML screening skipped because it is no longer enabled for this order.', 'didit-verify'));
-      if ('pending' === $order->get_meta(self::hold_key('aml'))) {
-        self::remove_hold_reason($order, 'aml');
-        $order->save();
-        self::release_hold($order, __('Didit: AML screening no longer applies - order released.', 'didit-verify'));
-      }
+      Didit_Verify_Lock::with(self::order_lock((int) $order->get_id()), function () use ($order_id) {
+        $order = self::fresh_order($order_id);
+        if (!$order || 'yes' !== $order->get_meta('_didit_aml_requested')) {
+          return;
+        }
+        self::add_result_note($order, __('Didit: automatic AML screening skipped because it is no longer enabled for this order.', 'didit-verify'));
+        if ('pending' === $order->get_meta(self::hold_key('aml'))) {
+          self::remove_hold_reason($order, 'aml');
+          $order->save();
+          self::release_hold($order, __('Didit: AML screening no longer applies - order released.', 'didit-verify'));
+        }
+      }, null, 200);
       return;
     }
     $name = self::billing_name($order);
