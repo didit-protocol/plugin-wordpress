@@ -613,16 +613,17 @@ final class Didit_Verify_Actions
       return;
     }
     $order_id = (int) $order->get_id();
-    Didit_Verify_Lock::with(self::order_lock($order_id), function () use ($order) {
-      self::release_by_store($order);
+    Didit_Verify_Lock::with(self::order_lock($order_id), function () use ($order, $order_id) {
+      // The order as stored now, so reasons another request recorded since the order
+      // screen was loaded are released too, not left behind on the stored order.
+      self::release_by_store(self::fresh_order($order_id) ?: $order);
     }, null, 200);
   }
 
   /** Called with the order lock held. */
   private static function release_by_store($order)
   {
-    // Reasons another request recorded since the order screen was loaded are released too.
-    $reasons = self::current_reasons($order);
+    $reasons = self::hold_reasons($order);
     foreach (self::REASONS as $reason) {
       self::remove_hold_reason($order, $reason);
     }

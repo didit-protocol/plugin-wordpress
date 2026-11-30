@@ -1379,10 +1379,29 @@ final class Didit_Verify
     return '' === $owner ? '' : (string) get_option($this->checkout_key($owner), '');
   }
 
+  /** The checkout session validated for the order being placed in this request. */
+  private $checkout_session = '';
+
   /**
-   * The checkout session for an order being placed: the one the checkout posted, else
-   * the one this browser started last (its field is empty after the page reloaded).
-   * Either way checkout_session_is_approved() decides whether it counts.
+   * The approved checkout session for an order being placed: the one the checkout
+   * posted, else the one this browser started last (the checkout's field and block data
+   * are empty after a second hosted redirect reloaded the page). '' when neither is.
+   */
+  private function approved_checkout_session($posted): string
+  {
+    $posted = is_string($posted) ? sanitize_text_field($posted) : '';
+    foreach (array_unique(array_filter([$posted, $this->visitor_checkout_session()])) as $session_id) {
+      if ($this->checkout_session_is_approved($session_id)) {
+        return $session_id;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * The checkout session to attach when no validation ran in this request: the posted
+   * one if it belongs to this browser, else this browser's last checkout session.
+   * attach_checkout_session() attaches it only if it is approved and unused.
    */
   private function checkout_session_for_request(string $posted): string
   {
@@ -2947,9 +2966,9 @@ final class Didit_Verify
       return;
     }
     $posted = isset($_POST['didit_session_id']) ? sanitize_text_field(wp_unslash($_POST['didit_session_id'])) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the checkout nonce; the value is checked against this browser's session.
-    $session_id = $this->checkout_session_for_request($posted);
+    $this->checkout_session = $this->approved_checkout_session($posted);
 
-    if (!$this->checkout_session_is_approved($session_id)) {
+    if ('' === $this->checkout_session) {
       wc_add_notice(
         __('Please complete identity verification before placing your order.', 'didit-verify'),
         'error'
@@ -2960,7 +2979,7 @@ final class Didit_Verify
   public function wc_save_order_meta($order_id)
   {
     // phpcs:ignore WordPress.Security.NonceVerification.Missing
-    $session_id = $this->checkout_session_for_request(sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? '')));
+    $session_id = $this->checkout_session ?: $this->checkout_session_for_request(sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? '')));
     $order = wc_get_order($order_id);
     if ($order && $session_id) {
       $this->attach_checkout_session($order, $session_id);
@@ -3657,10 +3676,9 @@ final class Didit_Verify
 
     $raw = WP_REST_Server::get_raw_data();
     $body = json_decode($raw, true);
-    $posted = $body['extensions']['didit-verify']['sessionId'] ?? '';
-    $session_id = $this->checkout_session_for_request(is_string($posted) ? $posted : '');
+    $session_id = $this->approved_checkout_session($body['extensions']['didit-verify']['sessionId'] ?? '');
 
-    if (!$this->checkout_session_is_approved($session_id)) {
+    if ('' === $session_id) {
       return new WP_Error(
         'didit_verification_required',
         __('Please complete identity verification before placing your order.', 'didit-verify'),
