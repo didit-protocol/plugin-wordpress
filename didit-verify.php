@@ -1267,6 +1267,11 @@ final class Didit_Verify
       // an account created at checkout can still find this browser's registration check.
       update_option($this->registration_key($owner), $session_id, false);
     }
+    if ('checkout' === $placement && !$order) {
+      // Likewise for checkout: a registration check started after it (a second hosted
+      // redirect) reloads the checkout page, whose fields then start empty.
+      update_option($this->checkout_key($owner), $session_id, false);
+    }
     if ($user_id) {
       // A business check never stands in for the person's own identity check.
       update_user_meta($user_id, 'business' === $placement ? '_didit_kyb_pending_session_id' : '_didit_pending_session_id', $session_id);
@@ -1359,6 +1364,51 @@ final class Didit_Verify
   public function registration_key(string $owner): string
   {
     return 'didit_registration_' . $owner;
+  }
+
+  public function checkout_key(string $owner): string
+  {
+    return 'didit_checkout_' . $owner;
+  }
+
+  /** The checkout session this browser started last, if any. */
+  public function visitor_checkout_session(): string
+  {
+    $owner = $this->verification_owner();
+    return '' === $owner ? '' : (string) get_option($this->checkout_key($owner), '');
+  }
+
+  /**
+   * The checkout session for an order being placed: the one the checkout posted, else
+   * the one this browser started last (its field is empty after the page reloaded).
+   * Either way checkout_session_is_approved() decides whether it counts.
+   */
+  private function checkout_session_for_request(string $posted): string
+  {
+    $posted = sanitize_text_field($posted);
+    if ('' !== $posted && $this->valid_session_id($posted) && $this->session_belongs_to_request($this->stored_session($posted))) {
+      return $posted;
+    }
+    return $this->visitor_checkout_session();
+  }
+
+  /**
+   * This browser's checkout session when its stored decision already approves it for
+   * the checkout workflow, so a reloaded checkout shows it as done. Reads only what is
+   * stored; placing the order still confirms it with Didit.
+   */
+  public function visitor_checkout_approval(): string
+  {
+    $session_id = $this->visitor_checkout_session();
+    $record = '' !== $session_id ? $this->stored_session($session_id) : false;
+    $workflow_id = Didit_Verify_Workflows::workflow_for('checkout');
+    if (!is_array($record) || '' === $workflow_id || !$this->session_belongs_to_request($record)
+      || !empty($record['consumed_order_id']) || $this->record_workflow($record) !== $workflow_id
+      || 'checkout' !== (string) ($record['placement'] ?? '')
+      || 'Approved' !== $this->grant_status($record, $this->normalize_status($record['status'] ?? ''), 'checkout')) {
+      return '';
+    }
+    return $session_id;
   }
 
   /** The registration session this browser started last, if any. */
@@ -2836,6 +2886,32 @@ final class Didit_Verify
     return 'redirect' === get_option('didit_display_mode', 'modal') ? ' data-display="redirect"' : '';
   }
 
+  /**
+   * The checkout button. With $approved (this browser's approved checkout session) it
+   * renders as done and carries the session, which the script copies into the classic
+   * field and the block checkout's data.
+   */
+  private function checkout_button(string $text, string $success, string $attrs, string $approved): string
+  {
+    if ('' !== $approved) {
+      return sprintf(
+        '<button type="button" class="didit-verify-btn didit-verified" disabled data-text="%1$s" data-success="%2$s" data-wc="1" data-placement="checkout" data-session-id="%3$s"%4$s>%5$s</button>',
+        esc_attr($text),
+        esc_attr($success),
+        esc_attr($approved),
+        $attrs,
+        esc_html($success)
+      );
+    }
+    return sprintf(
+      '<button type="button" class="didit-verify-btn" data-text="%1$s" data-success="%2$s" data-wc="1" data-placement="checkout"%3$s>%4$s</button>',
+      esc_attr($text),
+      esc_attr($success),
+      $attrs,
+      esc_html($text)
+    );
+  }
+
   public function wc_checkout_field()
   {
     if ('checkout' !== $this->wc_mode() || !$this->wc_cart_requires_verification()) {
@@ -2848,17 +2924,15 @@ final class Didit_Verify
     $button_attrs = $this->button_attributes($is_embedded);
     $btn_text = $this->btn_text();
     $btn_success = $this->btn_success_text();
+    $approved = $this->visitor_checkout_approval();
     ?>
     <div id="didit-wc-verify" class="didit-verify-wrap didit-wc-verification">
       <h3 style="margin-top:0;"><?php echo esc_html($this->wc_box_title()); ?></h3>
       <p class="didit-verification-description">
         <?php echo esc_html($this->wc_checkout_text()); ?>
       </p>
-      <button type="button" class="didit-verify-btn" data-text="<?php echo esc_attr($btn_text); ?>"
-        data-success="<?php echo esc_attr($btn_success); ?>" data-wc="1" data-placement="checkout" <?php echo $button_attrs; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- fixed attribute strings from button_attributes(). ?>>
-        <?php echo esc_html($btn_text); ?>
-      </button>
-      <input type="hidden" name="didit_session_id" id="didit_session_id" value="" />
+      <?php echo $this->checkout_button($btn_text, $btn_success, $button_attrs, $approved); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in checkout_button(). ?>
+      <input type="hidden" name="didit_session_id" id="didit_session_id" value="<?php echo esc_attr($approved); ?>" />
       <?php if ($is_embedded): ?>
         <div class="didit-embed-container" id="didit-wc-embed"></div>
       <?php endif; ?>
@@ -2871,7 +2945,8 @@ final class Didit_Verify
     if ('checkout' !== $this->wc_mode() || !$this->wc_cart_requires_verification()) {
       return;
     }
-    $session_id = isset($_POST['didit_session_id']) ? sanitize_text_field(wp_unslash($_POST['didit_session_id'])) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the checkout nonce; the value is checked against this browser's session.
+    $posted = isset($_POST['didit_session_id']) ? sanitize_text_field(wp_unslash($_POST['didit_session_id'])) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the checkout nonce; the value is checked against this browser's session.
+    $session_id = $this->checkout_session_for_request($posted);
 
     if (!$this->checkout_session_is_approved($session_id)) {
       wc_add_notice(
@@ -2884,7 +2959,7 @@ final class Didit_Verify
   public function wc_save_order_meta($order_id)
   {
     // phpcs:ignore WordPress.Security.NonceVerification.Missing
-    $session_id = sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? ''));
+    $session_id = $this->checkout_session_for_request(sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? '')));
     $order = wc_get_order($order_id);
     if ($order && $session_id) {
       $this->attach_checkout_session($order, $session_id);
@@ -3130,7 +3205,7 @@ final class Didit_Verify
     $erased = function ($id) use ($session_hash) {
       return is_string($id) && '' !== $id && hash_equals($session_hash, hash('sha256', $id));
     };
-    foreach ([$this->resume_key($owner), $this->registration_key($owner)] as $key) {
+    foreach ([$this->resume_key($owner), $this->registration_key($owner), $this->checkout_key($owner)] as $key) {
       if ($erased(get_option($key, ''))) {
         delete_option($key);
       }
@@ -3436,6 +3511,7 @@ final class Didit_Verify
     $button_attrs = $this->button_attributes($is_embedded);
     $btn_text = $this->btn_text();
     $btn_success = $this->btn_success_text();
+    $approved = $this->visitor_checkout_approval();
 
     ob_start();
     ?>
@@ -3444,10 +3520,7 @@ final class Didit_Verify
       <p class="didit-verification-description">
         <?php echo esc_html($this->wc_checkout_text()); ?>
       </p>
-      <button type="button" class="didit-verify-btn" data-text="<?php echo esc_attr($btn_text); ?>"
-        data-success="<?php echo esc_attr($btn_success); ?>" data-wc="1" data-placement="checkout"<?php echo $button_attrs; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- fixed attribute strings from button_attributes(). ?>>
-        <?php echo esc_html($btn_text); ?>
-      </button>
+      <?php echo $this->checkout_button($btn_text, $btn_success, $button_attrs, $approved); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in checkout_button(). ?>
       <?php if ($is_embedded): ?>
         <div class="didit-embed-container" id="didit-wc-embed"></div>
       <?php endif; ?>
@@ -3482,7 +3555,8 @@ final class Didit_Verify
 
     $raw = WP_REST_Server::get_raw_data();
     $body = json_decode($raw, true);
-    $session_id = $body['extensions']['didit-verify']['sessionId'] ?? '';
+    $posted = $body['extensions']['didit-verify']['sessionId'] ?? '';
+    $session_id = $this->checkout_session_for_request(is_string($posted) ? $posted : '');
 
     if (!$this->checkout_session_is_approved($session_id)) {
       return new WP_Error(

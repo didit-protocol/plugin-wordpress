@@ -81,7 +81,7 @@ foreach ( [ 'didit_aml_screen_order', 'didit_wc_verification_reminder' ] as $did
 // Remove the session bindings and resume pointers created by this plugin, including object-cache entries.
 // phpcs:disable WordPress.DB.DirectDatabaseQuery -- one-time cleanup on uninstall.
 global $wpdb;
-foreach ( [ 'didit_bound_', 'didit_resume_', 'didit_approved_', 'didit_registration_', 'didit_contact_lock', '_transient_didit_contact_', '_transient_timeout_didit_contact_' ] as $didit_prefix ) {
+foreach ( [ 'didit_bound_', 'didit_resume_', 'didit_approved_', 'didit_registration_', 'didit_checkout_', 'didit_session_lock_', 'didit_hold_lock_', 'didit_contact_lock', '_transient_didit_contact_', '_transient_timeout_didit_contact_' ] as $didit_prefix ) {
 	$didit_binding_keys = $wpdb->get_col( $wpdb->prepare(
 		"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s",
 		$wpdb->esc_like( $didit_prefix ) . '%'
