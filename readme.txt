@@ -156,6 +156,9 @@ When the camera cannot start inside a frame, for example the liveness step on so
 * New: the WordPress personal data eraser deletes a person's verifications and checks at Didit and every Didit result on your site, and uninstalling removes every result stored on users and orders.
 * Releases are published to WordPress.org automatically from GitHub.
 
+= 0.3.6 =
+* Fix: on Android Chrome the camera no longer fails inside the verification frame when the site's Permissions-Policy header blocks it (for example `camera=()` from a security plugin or CDN). Chrome applies that header to every frame on the page and refuses the camera without a prompt; Safari ignores it, so iPhones were not affected. When the browser reports the camera as blocked, the plugin now opens Didit's hosted page instead of the modal or embedded frame, and the shopper returns to the same page with the checkout session kept. To keep the frame, allow the verification origin in the header, for example `camera=(self "https://verify.didit.me"), microphone=(self "https://verify.didit.me")`.
+
 
 = 0.3.5 =
 * Fix: retrying verification no longer creates another session or spends the visitor's hourly limit. The plugin reopens the session this browser (or this WooCommerce order) is already in, so a shopper can keep retrying until the flow completes. Before reopening a session the plugin asks Didit for its current status, so approved, declined, abandoned and expired sessions start a new verification, and the creation limit still stops a runaway loop.
@@ -249,6 +252,9 @@ When the camera cannot start inside a frame, for example the liveness step on so
 
 = 0.4.0 =
 Choose a Didit workflow per placement, see every check's result on orders and profiles, and add optional AML screening, phone and email codes and Sign in with Didit.
+
+= 0.3.6 =
+Fixes the Android Chrome camera error at the liveness step on sites whose Permissions-Policy header blocks the camera.
 
 
 = 0.3.4 =

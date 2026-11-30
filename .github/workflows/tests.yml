@@ -38,3 +38,12 @@ jobs:
           bin/build-zip.sh
           unzip -l build/didit-verify.zip | awk '{print $4}' | grep -E '^didit-verify/(tests|bin|\.github|\.claude|\.wordpress-org|docker-compose\.yml|README\.md)' && exit 1 || true
           unzip -l build/didit-verify.zip | grep -q 'didit-verify/includes/class-didit-workflows.php'
+  js:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check assets/js/didit-verify.js
+      - run: node tests/test-camera-policy-fallback.mjs
