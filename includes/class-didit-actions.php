@@ -469,18 +469,31 @@ final class Didit_Verify_Actions
    * An order 0.3.x held for identity verification. That version recorded only
    * `_didit_held` (every hold since 0.4.0 also records the status to return to), so the
    * hold stands for identity until the order's own session is approved or the store
-   * releases it.
+   * releases it. An order the merchant already moved out of on-hold by hand under 0.3.x
+   * is not held again.
    */
   private static function is_legacy_identity_hold($order): bool
   {
     if ('yes' !== $order->get_meta('_didit_held') || '' !== (string) $order->get_meta('_didit_held_from')
-      || '' !== (string) $order->get_meta('_didit_hold_released')) {
+      || '' !== (string) $order->get_meta('_didit_hold_released') || !self::stored_on_hold($order)) {
       return false;
     }
     $confirmed = (string) $order->get_meta('_didit_confirmed_session_id');
     $approved = '' !== $confirmed && $confirmed === (string) $order->get_meta('_didit_session_id')
       && 'Approved' === (string) $order->get_meta('_didit_status');
     return !$approved;
+  }
+
+  /** On hold as loaded, before any status change this request has not saved yet. */
+  private static function stored_on_hold($order): bool
+  {
+    if (is_callable([$order, 'get_data'])) {
+      $data = $order->get_data();
+      if (isset($data['status'])) {
+        return 'on-hold' === (string) $data['status'];
+      }
+    }
+    return $order->has_status('on-hold');
   }
 
   /**
