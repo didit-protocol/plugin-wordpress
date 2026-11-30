@@ -67,7 +67,8 @@ final class Didit_Verify
 
     add_action('woocommerce_loaded', [$this, 'wc_hooks']);
 
-    add_filter('wp_privacy_personal_data_erasers', [$this, 'register_eraser']);
+    // Late, so the eraser can be put first in the list: see register_eraser().
+    add_filter('wp_privacy_personal_data_erasers', [$this, 'register_eraser'], 99);
     add_action('show_user_profile', [$this, 'user_profile_report']);
     add_action('edit_user_profile', [$this, 'user_profile_report']);
 
@@ -2981,13 +2982,20 @@ final class Didit_Verify
     Didit_Verify_Actions::render_order_results($order);
   }
 
+  /**
+   * WordPress runs erasers in list order. WooCommerce's order eraser anonymises the
+   * billing email this eraser uses to find guest orders, so Didit's eraser goes first.
+   */
   public function register_eraser($erasers)
   {
-    $erasers['didit-verify'] = [
-      'eraser_friendly_name' => __('Didit verification', 'didit-verify'),
-      'callback' => [$this, 'erase_personal_data'],
-    ];
-    return $erasers;
+    $erasers = is_array($erasers) ? $erasers : [];
+    unset($erasers['didit-verify']);
+    return [
+      'didit-verify' => [
+        'eraser_friendly_name' => __('Didit verification', 'didit-verify'),
+        'callback' => [$this, 'erase_personal_data'],
+      ],
+    ] + $erasers;
   }
 
   /**
@@ -2995,7 +3003,9 @@ final class Didit_Verify
    * account or to their orders (current and superseded), the verification status and
    * check summaries on their account and on every order placed with their email or
    * account (guest orders included), the plugin's result notes on those orders, and
-   * their sign-in link. Verification data held by Didit is deleted from the Didit Console.
+   * their sign-in link. Each verification, AML screening and phone or email check is
+   * first deleted at Didit through the API (as a privacy erasure); a local record goes
+   * once Didit confirms, so a failed call can be finished by running the erasure again.
    * Orders are processed in pages, as WordPress asks erasers to do.
    */
   public function erase_personal_data($email, $page = 1)
@@ -3005,6 +3015,7 @@ final class Didit_Verify
     $user = get_user_by('email', $email);
     $user_id = $user ? (int) $user->ID : 0;
     $removed = false;
+    $retained = false;
 
     // Progress is kept between eraser pages: first the orders, 50 per page, then the
     // stored sessions, one bounded batch per page from where the previous page stopped.
@@ -3029,15 +3040,22 @@ final class Didit_Verify
       }
       foreach ($orders as $order) {
         $state['order_ids'][] = (int) $order->get_id();
-        $removed = $this->erase_order_results($order) || $removed;
+        $erased = $this->erase_order_results($order);
+        $removed = $erased['removed'] || $removed;
+        $retained = $erased['retained'] || $retained;
       }
       $state['order_page']++;
       $state['orders_done'] = count($orders) < $per_page;
     }
 
     if (1 === $page && $user_id) {
-      foreach ($this->didit_user_meta_keys($user_id) as $key) {
-        $removed = delete_user_meta($user_id, $key) || $removed;
+      if (Didit_Verify_Api::delete_sessions($this->user_didit_session_ids($user_id))) {
+        // Kept until Didit confirms, so running the erasure again can finish the job.
+        $retained = true;
+      } else {
+        foreach ($this->didit_user_meta_keys($user_id) as $key) {
+          $removed = delete_user_meta($user_id, $key) || $removed;
+        }
       }
     }
 
@@ -3046,6 +3064,7 @@ final class Didit_Verify
       if ($user_id || $state['order_ids']) {
         $batch = $this->erase_session_records($user_id, $state['order_ids'], $state['cursor']);
         $removed = $batch['removed'] || $removed;
+        $retained = $batch['retained'] || $retained;
         $state['cursor'] = $batch['cursor'];
         $done = $batch['done'];
       } else {
@@ -3058,12 +3077,35 @@ final class Didit_Verify
       set_transient($state_key, $state, DAY_IN_SECONDS);
     }
 
+    $messages = [];
+    if ($removed) {
+      $messages[] = __('Didit verification results were deleted from this site and from Didit.', 'didit-verify');
+    }
+    if ($retained) {
+      $messages[] = __('Didit did not confirm the deletion of some verifications (check the API key and the connection to Didit). Run this erasure again to finish deleting them.', 'didit-verify');
+    }
     return [
       'items_removed' => $removed,
-      'items_retained' => false,
-      'messages' => $removed ? [__('Didit verification results were deleted from this site. Delete the verification in the Didit Console to remove it from Didit.', 'didit-verify')] : [],
+      'items_retained' => $retained,
+      'messages' => $messages,
       'done' => $done,
     ];
+  }
+
+  /** The Didit session IDs the user's account points to, current and earlier. */
+  private function user_didit_session_ids(int $user_id): array
+  {
+    $ids = [];
+    foreach (['_didit_session_id', '_didit_pending_session_id', '_didit_confirmed_session_id', '_didit_kyb_pending_session_id', '_didit_kyb_session_id'] as $key) {
+      $ids[] = (string) get_user_meta($user_id, $key, true);
+    }
+    foreach (['_didit_workflow_sessions', '_didit_placement_sessions', '_didit_approved_workflows'] as $key) {
+      $map = get_user_meta($user_id, $key, true);
+      foreach (is_array($map) ? $map : [] as $id) {
+        $ids[] = (string) $id;
+      }
+    }
+    return array_values(array_unique(array_filter($ids, [$this, 'valid_session_id'])));
   }
 
   /** Every user meta key this plugin wrote for the user (all start with _didit). */
@@ -3095,19 +3137,64 @@ final class Didit_Verify
     return array_values(array_unique(array_filter($keys)));
   }
 
-  /** Remove the Didit results stored on an order, and the plugin's notes on it. */
-  private function erase_order_results($order): bool
+  /**
+   * Remove the Didit results stored on an order, and the plugin's notes on it, after
+   * Didit confirms it deleted the order's sessions, screenings and contact checks.
+   *
+   * @return array{removed: bool, retained: bool}
+   */
+  private function erase_order_results($order): array
   {
-    $removed = false;
-    $sessions = [(string) $order->get_meta('_didit_session_id'), (string) $order->get_meta('_didit_confirmed_session_id')];
+    $order_id = (int) $order->get_id();
+    $result = ['removed' => false, 'retained' => false];
     // A screening still queued would send the billing name to Didit and store a new
     // result after this erasure, so it is cancelled first.
-    Didit_Verify_Actions::cancel_screening((int) $order->get_id());
+    Didit_Verify_Actions::cancel_screening($order_id);
+    // Deleted at Didit before the order's lock is taken (the calls can be slow); IDs a
+    // check in flight adds meanwhile are deleted under the lock below.
+    if (Didit_Verify_Api::delete_sessions(Didit_Verify_Actions::didit_ids($order))) {
+      $result['retained'] = true;
+      return $result;
+    }
+    $sessions = [];
+    // Under the order's lock, which screenings, contact checks and confirmations take to
+    // write their result: one finishing now either lands before this and is erased, or
+    // after it and finds its request gone.
+    $work = function () use ($order_id, $order, &$result, &$sessions) {
+      $order = Didit_Verify_Actions::fresh_order($order_id) ?: $order;
+      if (Didit_Verify_Api::delete_sessions(Didit_Verify_Actions::didit_ids($order))) {
+        $result['retained'] = true;
+        return;
+      }
+      $sessions = [(string) $order->get_meta('_didit_session_id'), (string) $order->get_meta('_didit_confirmed_session_id')];
+      $result['removed'] = $this->erase_order_meta($order);
+    };
+    if (null === Didit_Verify_Lock::with(Didit_Verify_Actions::order_lock($order_id), function () use ($work) {
+      $work();
+      return true;
+    }, null, 200)) {
+      // Erasure is not skipped because a writer holds the lock for long.
+      $work();
+    }
+    foreach (array_unique(array_filter($sessions)) as $session_id) {
+      $record = $this->stored_session($session_id);
+      if (is_array($record)) {
+        $this->delete_session_record($session_id, $record);
+        $result['removed'] = true;
+      }
+    }
+    return $result;
+  }
+
+  /** Called with the order lock held. */
+  private function erase_order_meta($order): bool
+  {
+    $removed = false;
     $keys = ['_didit_session_id', '_didit_session_url', '_didit_status', '_didit_confirmed_session_id', '_didit_verified_at', Didit_Verify_Report::META,
-      '_didit_aml', '_didit_aml_requested', '_didit_aml_runs', '_didit_hold_reasons', Didit_Verify_Actions::hold_key('identity'), Didit_Verify_Actions::hold_key('aml'),
+      '_didit_aml', '_didit_aml_requested', '_didit_aml_runs', '_didit_aml_request_ids', '_didit_hold_reasons', Didit_Verify_Actions::hold_key('identity'), Didit_Verify_Actions::hold_key('aml'),
       '_didit_held', '_didit_held_from', '_didit_hold_released', '_didit_reminder_count'];
     foreach (['phone', 'email'] as $channel) {
-      foreach (['status', 'verified_hash', 'sent_hash'] as $suffix) {
+      foreach (['status', 'verified_hash', 'sent_hash', 'request_ids', 'in_flight'] as $suffix) {
         $keys[] = '_didit_' . $channel . '_' . $suffix;
       }
     }
@@ -3133,13 +3220,6 @@ final class Didit_Verify
     if (method_exists('Didit_Verify_Actions', 'delete_result_notes')) {
       $removed = Didit_Verify_Actions::delete_result_notes((int) $order->get_id()) > 0 || $removed;
     }
-    foreach (array_unique(array_filter($sessions)) as $session_id) {
-      $record = $this->stored_session($session_id);
-      if (is_array($record)) {
-        $this->delete_session_record($session_id, $record);
-        $removed = true;
-      }
-    }
     return $removed;
   }
 
@@ -3148,12 +3228,12 @@ final class Didit_Verify
    * superseded attempts that no pointer leads to any more. One call reads one batch,
    * from $cursor on, so an eraser page does bounded work on a large store.
    *
-   * @return array{removed: bool, cursor: string, done: bool}
+   * @return array{removed: bool, retained: bool, cursor: string, done: bool}
    */
   private function erase_session_records(int $user_id, array $order_ids, string $cursor = ''): array
   {
     global $wpdb;
-    $result = ['removed' => false, 'cursor' => $cursor, 'done' => true];
+    $result = ['removed' => false, 'retained' => false, 'cursor' => $cursor, 'done' => true];
     if (!isset($wpdb) || !is_object($wpdb) || !method_exists($wpdb, 'get_results')) {
       return $result;
     }
@@ -3175,9 +3255,24 @@ final class Didit_Verify
       $mine = ($user_id && ((int) ($record['user_id'] ?? 0) === $user_id || (int) ($record['consumed_user_id'] ?? 0) === $user_id))
         || ($order_ids && (in_array((int) ($record['order_id'] ?? 0), $order_ids, true) || in_array((int) ($record['consumed_order_id'] ?? 0), $order_ids, true)));
       if ($mine) {
-        delete_option($name);
-        // The option name carries the session ID's hash, so only this session's pointers go.
-        $this->forget_visitor_pointers($record, substr($name, strlen('didit_bound_')));
+        // Records since 0.4.0 keep their session ID: Didit deletes the session first.
+        // Older records are reached through the account's and orders' IDs deleted above.
+        $session_id = (string) ($record['session_id'] ?? '');
+        if ('' !== $session_id && !Didit_Verify_Api::delete_session($session_id)) {
+          $result['retained'] = true;
+          continue;
+        }
+        // The option name carries the session ID's hash: it names the session's lock and
+        // selects only this session's pointers.
+        $session_hash = substr($name, strlen('didit_bound_'));
+        $erase = function () use ($name, $record, $session_hash) {
+          delete_option($name);
+          $this->forget_visitor_pointers($record, $session_hash);
+          return true;
+        };
+        if (null === Didit_Verify_Lock::with($this->session_lock_for_hash($session_hash), $erase, null, 200)) {
+          $erase();
+        }
         $result['removed'] = true;
       }
     }
@@ -3185,10 +3280,17 @@ final class Didit_Verify
     return $result;
   }
 
+  /** Under the session's lock, so a confirmation in flight cannot write the record back. */
   private function delete_session_record(string $session_id, array $record)
   {
-    delete_option($this->session_key($session_id));
-    $this->forget_visitor_pointers($record, hash('sha256', $session_id));
+    $erase = function () use ($session_id, $record) {
+      delete_option($this->session_key($session_id));
+      $this->forget_visitor_pointers($record, hash('sha256', $session_id));
+      return true;
+    };
+    if (null === Didit_Verify_Lock::with($this->session_lock($session_id), $erase, null, 200)) {
+      $erase();
+    }
   }
 
   /**
