@@ -57,12 +57,14 @@ final class Didit_Verify_Actions
   {
     printf(
       '<label><input type="checkbox" name="didit_aml_enabled" value="1" %s /> %s</label>
+      <p class="description"><strong>%s</strong></p>
       <p style="margin-top:.5rem">%s <input type="number" step="0.01" min="0" name="didit_aml_threshold" value="%s" style="width:8em" /></p>
       <p><label><input type="checkbox" name="didit_aml_monitoring" value="1" %s /> %s</label></p>
       <p><label><input type="checkbox" name="didit_aml_hold" value="1" %s /> %s</label></p>
       <p class="description">%s</p>',
       checked((bool) get_option('didit_aml_enabled', false), true, false),
       esc_html__('Screen the billing name against sanctions and PEP lists', 'didit-verify'),
+      esc_html__('Off by default. Each screening is billed to your Didit account.', 'didit-verify'),
       esc_html__('When the order total is at least', 'didit-verify'),
       esc_attr((string) get_option('didit_aml_threshold', 0)),
       checked((bool) get_option('didit_aml_monitoring', false), true, false),
@@ -197,11 +199,39 @@ final class Didit_Verify_Actions
     $data = Didit_Verify_Api::request('POST', '/v3/aml/', $body, [
       'Idempotency-Key' => self::idempotency_key($order->get_id(), $name, (int) $order->get_meta('_didit_aml_runs')),
     ], 60);
-    // The call can take a minute: reload, so this result is written over the order as it is
-    // now (identity may have cleared meanwhile) and not saved at all if it was erased.
-    $order = wc_get_order($order_id);
+    // The call can take a minute. The result is written under the order's lock (the one
+    // erasure, releases and the status gate take) over the order as stored now, so it is
+    // never written over an erasure or a release that happened meanwhile.
+    $order_id = (int) $order->get_id();
+    $written = Didit_Verify_Lock::with(self::order_lock($order_id), function () use ($order_id, $data, $body) {
+      self::record_screening($order_id, $data, $body);
+      return true;
+    }, false, 200);
+    if (!$written) {
+      // The same idempotency key returns this screening again without a second charge.
+      if (function_exists('as_schedule_single_action')) {
+        as_schedule_single_action(time() + MINUTE_IN_SECONDS, self::AML_HOOK, [$order_id], 'didit-verify');
+      } elseif (function_exists('wp_schedule_single_event')) {
+        wp_schedule_single_event(time() + MINUTE_IN_SECONDS, self::AML_HOOK, [$order_id]);
+      }
+    }
+  }
+
+  /** Called with the order lock held. */
+  private static function record_screening(int $order_id, $data, array $body)
+  {
+    $order = self::fresh_order($order_id);
+    $request_id = is_array($data) && is_string($data['request_id'] ?? null) ? sanitize_text_field($data['request_id']) : '';
     if (!$order || 'yes' !== $order->get_meta('_didit_aml_requested')) {
+      // Erased while the screening ran: the screening Didit just stored goes too.
+      if ('' !== $request_id) {
+        Didit_Verify_Api::delete_session($request_id);
+      }
       return;
+    }
+    if ('' !== $request_id) {
+      // Kept so the personal-data eraser can delete the screening at Didit.
+      self::remember_didit_id($order, '_didit_aml_request_ids', $request_id);
     }
     if (is_wp_error($data)) {
       self::add_result_note($order, sprintf(
@@ -250,7 +280,12 @@ final class Didit_Verify_Actions
       // The reason is kept whatever the current status, so an identity approval cannot
       // release the order while this result is outstanding. Unpaid orders keep their status
       // and WooCommerce's payment step selects on-hold instead of processing or completed.
-      self::add_hold_reason($order, 'aml', 'flagged');
+      if (!self::add_hold_reason($order, 'aml', 'flagged')) {
+        // The merchant released Didit's hold on this order: the result is recorded only.
+        self::add_result_note($order, __('Didit: the order is not held for this AML result because the store released the Didit hold.', 'didit-verify'));
+        $order->save();
+        return;
+      }
       $order->save();
       if ($order->has_status(['processing', 'completed'])) {
         self::hold($order, $order->has_status('completed') ? 'completed' : 'processing');
@@ -258,6 +293,76 @@ final class Didit_Verify_Actions
       return;
     }
     $order->save();
+  }
+
+  /** Remember a Didit session ID (screening or contact check) on the order. Callers save. */
+  public static function remember_didit_id($order, string $key, string $id)
+  {
+    $ids = $order->get_meta($key);
+    $ids = is_array($ids) ? $ids : [];
+    if (!in_array($id, $ids, true)) {
+      $ids[] = $id;
+      $order->update_meta_data($key, $ids);
+    }
+  }
+
+  /** Every Didit session ID stored on an order: verification sessions, screenings and contact checks. */
+  public static function didit_ids($order): array
+  {
+    $ids = [(string) $order->get_meta('_didit_session_id'), (string) $order->get_meta('_didit_confirmed_session_id')];
+    foreach (['_didit_aml_request_ids', '_didit_phone_request_ids', '_didit_email_request_ids'] as $key) {
+      $list = $order->get_meta($key);
+      foreach (is_array($list) ? $list : [] as $id) {
+        $ids[] = (string) $id;
+      }
+    }
+    return array_values(array_unique(array_filter($ids)));
+  }
+
+  /* ── Order lock ── */
+
+  /**
+   * One lock per order, taken by every writer of Didit's holds (screenings, identity
+   * results, releases), by the status gate while an order moves to fulfillment, and by
+   * erasure. It is re-entrant within a request, so a writer can save the order it holds.
+   */
+  public static function order_lock(int $order_id): string
+  {
+    return 'didit_hold_lock_' . $order_id;
+  }
+
+  /**
+   * The order as stored now, not a copy this request cached before another request
+   * changed it.
+   */
+  public static function fresh_order($order_id)
+  {
+    $order_id = (int) $order_id;
+    if ($order_id <= 0 || !function_exists('wc_get_order')) {
+      return null;
+    }
+    if (function_exists('wc_get_container') && class_exists('Automattic\WooCommerce\Caches\OrderCache')) {
+      try {
+        wc_get_container()->get('Automattic\WooCommerce\Caches\OrderCache')->remove($order_id);
+      } catch (\Throwable $e) {
+        unset($e);
+      }
+    }
+    if (function_exists('clean_post_cache')) {
+      clean_post_cache($order_id);
+    }
+    return wc_get_order($order_id) ?: null;
+  }
+
+  /** Outstanding reasons on the order object and on the order as stored now. */
+  private static function current_reasons($order): array
+  {
+    $reasons = self::hold_reasons($order);
+    $stored = self::fresh_order($order->get_id());
+    if ($stored && $stored !== $order) {
+      $reasons = array_values(array_unique(array_merge($reasons, self::hold_reasons($stored))));
+    }
+    return $reasons;
   }
 
   /* ── Order holds ── */
