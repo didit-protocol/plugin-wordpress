@@ -3304,20 +3304,29 @@ final class Didit_Verify
    */
   public function wc_maybe_hold_order($order_id, $from, $to, $order)
   {
-    if (
-      in_array($to, ['processing', 'completed'], true)
-      && get_option('didit_wc_hold', false) && 'after_purchase' === $this->wc_mode()
-      && $order->get_meta('_didit_requires_verification')
-      && 'Approved' !== $this->confirmed_order_status($order)
-      && !$order->get_meta('_didit_hold_released')
-    ) {
-      Didit_Verify_Actions::add_hold_reason($order, 'identity');
-      $order->save();
-    } elseif ('Approved' === $this->confirmed_order_status($order) && in_array('identity', Didit_Verify_Actions::hold_reasons($order), true)) {
-      Didit_Verify_Actions::remove_hold_reason($order, 'identity');
-      $order->save();
+    // Under the order's lock, like every other writer of Didit's hold reasons.
+    $work = function () use ($order_id, $from, $to, $order) {
+      if (
+        in_array($to, ['processing', 'completed'], true)
+        && get_option('didit_wc_hold', false) && 'after_purchase' === $this->wc_mode()
+        && $order->get_meta('_didit_requires_verification')
+        && 'Approved' !== $this->confirmed_order_status($order)
+      ) {
+        // Refused once the store released Didit's hold on the order.
+        if (Didit_Verify_Actions::add_hold_reason($order, 'identity')) {
+          $order->save();
+        }
+      } elseif ('Approved' === $this->confirmed_order_status($order) && in_array('identity', Didit_Verify_Actions::hold_reasons($order), true)) {
+        Didit_Verify_Actions::remove_hold_reason($order, 'identity');
+        $order->save();
+      }
+      Didit_Verify_Actions::enforce_holds($order_id, $from, $to, $order);
+      return true;
+    };
+    // A lock that stays busy must not skip the hold: it is then applied without it.
+    if (!Didit_Verify_Lock::with(Didit_Verify_Actions::order_lock((int) $order_id), $work, false, 200)) {
+      $work();
     }
-    Didit_Verify_Actions::enforce_holds($order_id, $from, $to, $order);
   }
 
   public function wc_email_verification_link($order, $sent_to_admin, $plain_text, $email)
