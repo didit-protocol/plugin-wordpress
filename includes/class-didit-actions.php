@@ -1047,17 +1047,70 @@ final class Didit_Verify_Actions
     $body = 'phone' === $channel
       ? ['phone_number' => $value, 'vendor_data' => 'order-' . $order->get_id()]
       : ['email' => $value, 'vendor_data' => 'order-' . $order->get_id()];
+    // Mark this send as in flight on the order. Erasure removes the mark, so a send
+    // that returns after the order's data was erased records nothing.
+    $order_id = (int) $order->get_id();
+    $flight = bin2hex(random_bytes(8));
+    $key = '_didit_' . $channel . '_in_flight';
+    $marked = Didit_Verify_Lock::with(self::order_lock($order_id), function () use ($order_id, $key, $flight) {
+      $fresh = self::fresh_order($order_id);
+      if (!$fresh) {
+        return false;
+      }
+      $marks = $fresh->get_meta($key);
+      $marks = is_array($marks) ? $marks : [];
+      $marks[] = $flight;
+      $fresh->update_meta_data($key, $marks);
+      $fresh->save();
+      return true;
+    }, false);
+    if (!$marked) {
+      return new WP_Error('didit_busy', __('Something went wrong. Please try again.', 'didit-verify'), ['status' => 503]);
+    }
     $data = Didit_Verify_Api::request('POST', '/v3/' . $channel . '/send/', $body, [], 20);
+    $request_id = is_array($data) && is_string($data['request_id'] ?? null) ? sanitize_text_field($data['request_id']) : '';
+    $status = is_array($data) ? (string) ($data['status'] ?? '') : '';
+    $hash = self::contact_hash($channel, $value);
+    $recorded = Didit_Verify_Lock::with(self::order_lock($order_id), function () use ($order_id, $key, $flight, $channel, $hash, $request_id, $status) {
+      $fresh = self::fresh_order($order_id);
+      $marks = $fresh ? $fresh->get_meta($key) : [];
+      $marks = is_array($marks) ? $marks : [];
+      if (!in_array($flight, $marks, true)) {
+        return false;
+      }
+      $marks = array_values(array_diff($marks, [$flight]));
+      if ($marks) {
+        $fresh->update_meta_data($key, $marks);
+      } else {
+        $fresh->delete_meta_data($key);
+      }
+      if ('' !== $request_id) {
+        // Kept so the personal-data eraser can delete the check at Didit.
+        self::remember_didit_id($fresh, '_didit_' . $channel . '_request_ids', $request_id);
+      }
+      // "Retry" means a code was sent again while an earlier one was still pending.
+      if (in_array($status, ['Success', 'Retry'], true)) {
+        $fresh->update_meta_data('_didit_' . $channel . '_sent_hash', $hash);
+      }
+      $fresh->save();
+      return true;
+    }, 'busy', 200);
+    if ('busy' === $recorded) {
+      return new WP_Error('didit_busy', __('Something went wrong. Please try again.', 'didit-verify'), ['status' => 503]);
+    }
+    if (!$recorded) {
+      // The order's Didit data was erased meanwhile: the check Didit just stored goes too.
+      if ('' !== $request_id) {
+        Didit_Verify_Api::delete_session($request_id);
+      }
+      return new WP_Error('didit_contact_not_sent', __('We could not send a code to this contact. Please contact the store.', 'didit-verify'), ['status' => 409]);
+    }
     if (is_wp_error($data)) {
       return $data;
     }
-    // "Retry" means a code was sent again while an earlier one was still pending.
-    $status = (string) ($data['status'] ?? '');
     if (!in_array($status, ['Success', 'Retry'], true)) {
       return new WP_Error('didit_contact_not_sent', __('We could not send a code to this contact. Please contact the store.', 'didit-verify'), ['status' => 422]);
     }
-    $order->update_meta_data('_didit_' . $channel . '_sent_hash', self::contact_hash($channel, $value));
-    $order->save();
     return rest_ensure_response(['status' => 'Sent']);
   }
 
@@ -1091,12 +1144,30 @@ final class Didit_Verify_Actions
     if ('Approved' !== $result) {
       return new WP_Error('didit_code_rejected', __('That code is not valid. Check it or request a new one.', 'didit-verify'), ['status' => 422]);
     }
-    $order->update_meta_data('_didit_' . $channel . '_status', 'Approved');
-    $order->update_meta_data('_didit_' . $channel . '_verified_hash', $hash);
-    self::add_result_note($order, 'phone' === $channel
-      ? __('Didit: billing phone verified with a one-time code.', 'didit-verify')
-      : __('Didit: billing email verified with a one-time code.', 'didit-verify'));
-    $order->save();
+    // Written under the order's lock, and only while the code sent to this contact is
+    // still recorded: erasure removes it, so an approval arriving after the order's data
+    // was erased is not written back.
+    $order_id = (int) $order->get_id();
+    $written = Didit_Verify_Lock::with(self::order_lock($order_id), function () use ($order_id, $channel, $hash) {
+      $fresh = self::fresh_order($order_id);
+      $sent = $fresh ? (string) $fresh->get_meta('_didit_' . $channel . '_sent_hash') : '';
+      if ('' === $sent || !hash_equals($sent, $hash)) {
+        return false;
+      }
+      $fresh->update_meta_data('_didit_' . $channel . '_status', 'Approved');
+      $fresh->update_meta_data('_didit_' . $channel . '_verified_hash', $hash);
+      self::add_result_note($fresh, 'phone' === $channel
+        ? __('Didit: billing phone verified with a one-time code.', 'didit-verify')
+        : __('Didit: billing email verified with a one-time code.', 'didit-verify'));
+      $fresh->save();
+      return true;
+    }, 'busy', 200);
+    if ('busy' === $written) {
+      return new WP_Error('didit_busy', __('Something went wrong. Please try again.', 'didit-verify'), ['status' => 503]);
+    }
+    if (!$written) {
+      return new WP_Error('didit_code_stale', __('The contact on this order has changed. Request a new code.', 'didit-verify'), ['status' => 409]);
+    }
     return rest_ensure_response(['status' => 'Approved']);
   }
 
