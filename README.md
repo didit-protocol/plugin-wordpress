@@ -472,7 +472,7 @@ document.addEventListener('didit:complete', function (e) {
 
 ## Uninstall
 
-When the plugin is deleted via the WordPress admin, `uninstall.php` removes all plugin options, session bindings, user verification metadata and every `_didit_*` result stored on orders and products. The WordPress personal data eraser removes one person's Didit results.
+When the plugin is deleted via the WordPress admin, `uninstall.php` removes all plugin options, session bindings, user verification metadata and every `_didit_*` result stored on orders and products. The WordPress personal data eraser deletes one person's verifications, AML screenings and phone and email checks at Didit through the API (`DELETE /v3/session/{id}/delete/` as a privacy erasure), then their Didit results on the site, guest orders included.
 
 ## Install WooCommerce (for testing)
 
