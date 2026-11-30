@@ -99,9 +99,6 @@
     }
   }
 
-<<<<<<< HEAD
-  function returnedSession() {
-=======
   // Chrome applies this page's Permissions-Policy header to every frame on it, so with
   // camera=() the camera inside the verification frame is refused without a prompt,
   // whatever the frame's allow attribute says. The hosted page, opened at the top
@@ -121,8 +118,7 @@
     return btn.dataset.display === "redirect" || cameraBlocked();
   }
 
-  function returnedSessionId() {
->>>>>>> origin/main
+  function returnedSession() {
     var id = "";
     try {
       id = new URL(window.location.href).searchParams.get("verificationSessionId") || "";

@@ -74,6 +74,7 @@ async function run({ cameraAllowed, dataset }) {
     readyState: 'complete',
     addEventListener: (type, fn) => { listeners[type] = fn; },
     querySelector: (s) => (s === '.didit-verify-btn' ? button : null),
+    querySelectorAll: (s) => (s === '.didit-verify-btn' ? [button] : []),
     getElementById: (id) => (id === 'didit-embed' ? container : null),
     createElement: () => element({}),
     dispatchEvent() {},
@@ -120,7 +121,11 @@ for (const [label, dataset] of [
   ok(r.frames.length === 0, 'does not open the verification in a frame the camera cannot reach');
   ok(r.navigations.length === 1 && r.navigations[0] === HOSTED, 'sends the shopper to the hosted page at the top level');
   ok(r.requests[0] && r.requests[0].body.return_url === PAGE, 'asks Didit to return the shopper to this checkout page');
-  ok(Object.values(r.stored).includes(SESSION), 'remembers the session so the result is confirmed on return');
+  // The stored value is a JSON record ({ id, placement }) since 0.4.0; a bare ID before.
+  const storedIds = Object.values(r.stored).map((v) => {
+    try { const p = JSON.parse(v); return p && typeof p === 'object' ? p.id : v; } catch (e) { return v; }
+  });
+  ok(storedIds.includes(SESSION), 'remembers the session so the result is confirmed on return');
 
   console.log(`\nCheckout allows the camera, ${label} button`);
   const allowed = await run({ cameraAllowed: true, dataset });
