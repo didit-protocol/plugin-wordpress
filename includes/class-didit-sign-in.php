@@ -478,6 +478,10 @@ final class Didit_Verify_Sign_In
   {
     $allowed = self::check_login_allowed($user);
     if (is_wp_error($allowed)) {
+      // As wp_authenticate() does for a refused login, so lockout and audit plugins see it.
+      if (is_object($user) && !empty($user->user_login)) {
+        do_action('wp_login_failed', (string) $user->user_login, $allowed); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- core login hook, fired like wp_authenticate().
+      }
       return $allowed;
     }
     wp_set_current_user($user->ID);

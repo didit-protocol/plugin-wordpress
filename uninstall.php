@@ -81,7 +81,7 @@ foreach ( [ 'didit_aml_screen_order', 'didit_wc_verification_reminder' ] as $did
 // Remove the session bindings and resume pointers created by this plugin, including object-cache entries.
 // phpcs:disable WordPress.DB.DirectDatabaseQuery -- one-time cleanup on uninstall.
 global $wpdb;
-foreach ( [ 'didit_bound_', 'didit_resume_', 'didit_approved_', 'didit_registration_', 'didit_contact_lock', '_transient_didit_contact_', '_transient_timeout_didit_contact_' ] as $didit_prefix ) {
+foreach ( [ 'didit_bound_', 'didit_resume_', 'didit_approved_', 'didit_registration_', 'didit_checkout_', 'didit_session_lock_', 'didit_hold_lock_', 'didit_contact_lock', '_transient_didit_contact_', '_transient_timeout_didit_contact_' ] as $didit_prefix ) {
 	$didit_binding_keys = $wpdb->get_col( $wpdb->prepare(
 		"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s",
 		$wpdb->esc_like( $didit_prefix ) . '%'
@@ -123,12 +123,12 @@ $didit_note_ids = $wpdb->get_col( $wpdb->prepare(
 	'order_note',
 	'_didit_result_note'
 ) );
-// Versions before 0.4.0 did not mark their notes: system notes (author WooCommerce, never
-// a person) starting with the plugin's untranslated "Didit:" prefix.
+// Versions before 0.4.0 did not mark their notes: system notes starting with the plugin's
+// untranslated "Didit:" prefix. WooCommerce translates a system note's author name, so the
+// author's email tells them apart: a note a person added carries that person's account email.
 $didit_note_ids = array_merge( $didit_note_ids, (array) $wpdb->get_col( $wpdb->prepare(
-	"SELECT comment_ID FROM {$wpdb->comments} WHERE comment_type = %s AND comment_author = %s AND comment_content LIKE %s",
+	"SELECT c.comment_ID FROM {$wpdb->comments} c LEFT JOIN {$wpdb->users} u ON u.user_email = c.comment_author_email AND c.comment_author_email <> '' WHERE c.comment_type = %s AND c.comment_content LIKE %s AND u.ID IS NULL",
 	'order_note',
-	'WooCommerce',
 	$wpdb->esc_like( 'Didit:' ) . '%'
 ) ) );
 foreach ( array_unique( array_map( 'intval', $didit_note_ids ) ) as $didit_note_id ) {

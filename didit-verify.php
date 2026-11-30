@@ -67,7 +67,8 @@ final class Didit_Verify
 
     add_action('woocommerce_loaded', [$this, 'wc_hooks']);
 
-    add_filter('wp_privacy_personal_data_erasers', [$this, 'register_eraser']);
+    // Late, so the eraser can be put first in the list: see register_eraser().
+    add_filter('wp_privacy_personal_data_erasers', [$this, 'register_eraser'], 99);
     add_action('show_user_profile', [$this, 'user_profile_report']);
     add_action('edit_user_profile', [$this, 'user_profile_report']);
 
@@ -936,8 +937,11 @@ final class Didit_Verify
       return true;
     }
 
+    // Guest checkout is allowed only for the checkout verification itself: a cart that
+    // needs checking says nothing about the visitor's other placements.
+    $placement = is_array($placement_input) && is_string($placement_input['placement'] ?? null) ? $placement_input['placement'] : '';
     if (get_option('didit_require_login', true) && !is_user_logged_in()
-      && !('checkout' === $this->wc_mode() && $this->wc_cart_requires_verification())
+      && !('checkout' === $placement && 'checkout' === $this->wc_mode() && $this->wc_cart_requires_verification())
       && !Didit_Verify_Placements::guest_may_start($placement_input)) {
       return new WP_Error('rest_forbidden', __('You must be logged in to start verification.', 'didit-verify'), ['status' => 401]);
     }
@@ -1264,6 +1268,11 @@ final class Didit_Verify
       // an account created at checkout can still find this browser's registration check.
       update_option($this->registration_key($owner), $session_id, false);
     }
+    if ('checkout' === $placement && !$order) {
+      // Likewise for checkout: a registration check started after it (a second hosted
+      // redirect) reloads the checkout page, whose fields then start empty.
+      update_option($this->checkout_key($owner), $session_id, false);
+    }
     if ($user_id) {
       // A business check never stands in for the person's own identity check.
       update_user_meta($user_id, 'business' === $placement ? '_didit_kyb_pending_session_id' : '_didit_pending_session_id', $session_id);
@@ -1326,7 +1335,26 @@ final class Didit_Verify
 
   public function store_session($session_id, array $record)
   {
+    // The ID itself is kept so the personal-data eraser can delete the session at Didit.
+    $record['session_id'] = (string) $session_id;
     update_option($this->session_key($session_id), $record, false);
+  }
+
+  /** The record as stored now, past any copy this request cached before taking the lock. */
+  private function fresh_session($session_id)
+  {
+    return $this->valid_session_id($session_id) ? Didit_Verify_Lock::read_fresh_option($this->session_key($session_id)) : false;
+  }
+
+  /** The per-session lock that serializes confirmations, webhooks and erasure. */
+  public function session_lock($session_id): string
+  {
+    return $this->session_lock_for_hash(hash('sha256', (string) $session_id));
+  }
+
+  private function session_lock_for_hash(string $session_hash): string
+  {
+    return 'didit_session_lock_' . substr($session_hash, 0, 32);
   }
 
   public function resume_key(string $owner): string
@@ -1337,6 +1365,70 @@ final class Didit_Verify
   public function registration_key(string $owner): string
   {
     return 'didit_registration_' . $owner;
+  }
+
+  public function checkout_key(string $owner): string
+  {
+    return 'didit_checkout_' . $owner;
+  }
+
+  /** The checkout session this browser started last, if any. */
+  public function visitor_checkout_session(): string
+  {
+    $owner = $this->verification_owner();
+    return '' === $owner ? '' : (string) get_option($this->checkout_key($owner), '');
+  }
+
+  /** The checkout session validated for the order being placed in this request. */
+  private $checkout_session = '';
+
+  /**
+   * The approved checkout session for an order being placed: the one the checkout
+   * posted, else the one this browser started last (the checkout's field and block data
+   * are empty after a second hosted redirect reloaded the page). '' when neither is.
+   */
+  private function approved_checkout_session($posted): string
+  {
+    $posted = is_string($posted) ? sanitize_text_field($posted) : '';
+    foreach (array_unique(array_filter([$posted, $this->visitor_checkout_session()])) as $session_id) {
+      if ($this->checkout_session_is_approved($session_id)) {
+        return $session_id;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * The checkout session to attach when no validation ran in this request: the posted
+   * one if it belongs to this browser, else this browser's last checkout session.
+   * attach_checkout_session() attaches it only if it is approved and unused.
+   */
+  private function checkout_session_for_request(string $posted): string
+  {
+    $posted = sanitize_text_field($posted);
+    if ('' !== $posted && $this->valid_session_id($posted) && $this->session_belongs_to_request($this->stored_session($posted))) {
+      return $posted;
+    }
+    return $this->visitor_checkout_session();
+  }
+
+  /**
+   * This browser's checkout session when its stored decision already approves it for
+   * the checkout workflow, so a reloaded checkout shows it as done. Reads only what is
+   * stored; placing the order still confirms it with Didit.
+   */
+  public function visitor_checkout_approval(): string
+  {
+    $session_id = $this->visitor_checkout_session();
+    $record = '' !== $session_id ? $this->stored_session($session_id) : false;
+    $workflow_id = Didit_Verify_Workflows::workflow_for('checkout');
+    if (!is_array($record) || '' === $workflow_id || !$this->session_belongs_to_request($record)
+      || !empty($record['consumed_order_id']) || $this->record_workflow($record) !== $workflow_id
+      || 'checkout' !== (string) ($record['placement'] ?? '')
+      || 'Approved' !== $this->grant_status($record, $this->normalize_status($record['status'] ?? ''), 'checkout')) {
+      return '';
+    }
+    return $session_id;
   }
 
   /** The registration session this browser started last, if any. */
@@ -1526,28 +1618,28 @@ final class Didit_Verify
    */
   public function apply_confirmed_status($session_id, array $record, string $status, int $timestamp, $report = null): bool
   {
-    $lock = 'didit_session_lock_' . substr(hash('sha256', (string) $session_id), 0, 32);
-    $token = Didit_Verify_Lock::acquire($lock, 30);
-    if ('' === $token) {
-      return false;
-    }
-    $this->apply_status_locked((string) $session_id, $record, $status, $timestamp, $report);
-    Didit_Verify_Lock::release($lock, $token);
-    return true;
+    return (bool) Didit_Verify_Lock::with($this->session_lock($session_id), function () use ($session_id, $record, $status, $timestamp, $report) {
+      $this->apply_status_locked((string) $session_id, $record, $status, $timestamp, $report);
+      return true;
+    }, false);
   }
 
   private function apply_status_locked(string $session_id, array $record, string $status, int $timestamp, $report)
   {
-    $stored = $this->stored_session($session_id);
-    if (is_array($stored)) {
-      // Facts the caller just read from the decision join the stored record.
-      foreach (['workflow_id', 'session_kind', 'workflow_lookup_at'] as $fact) {
-        if (!empty($record[$fact])) {
-          $stored[$fact] = $record[$fact];
-        }
-      }
-      $record = $stored;
+    // Read from the database, not from the copy this request may have cached before the
+    // lock: otherwise two requests both see the old status and both fire completion.
+    $stored = $this->fresh_session($session_id);
+    if (!is_array($stored)) {
+      // Erased while the decision was being read: nothing is written back.
+      return;
     }
+    // Facts the caller just read from the decision join the stored record.
+    foreach (['workflow_id', 'session_kind', 'workflow_lookup_at'] as $fact) {
+      if (!empty($record[$fact])) {
+        $stored[$fact] = $record[$fact];
+      }
+    }
+    $record = $stored;
     $previous = (int) ($record['event_timestamp'] ?? 0);
     if ($timestamp < $previous) {
       return;
@@ -1605,14 +1697,19 @@ final class Didit_Verify
       $this->update_visitor_approval($record['owner'], $this->record_workflow($record), $session_id, $grant_status);
     }
     if (!empty($record['order_id']) && function_exists('wc_get_order')) {
-      $order = wc_get_order($record['order_id']);
-      if ($order && (string) $order->get_meta('_didit_session_id') === $session_id) {
-        if (is_array($report)) {
-          $order->update_meta_data(Didit_Verify_Report::META, $report);
-          $order->save();
+      // Under the order's lock and against the order as stored now: an order whose Didit
+      // data was erased no longer names this session and gets nothing back.
+      $order_id = (int) $record['order_id'];
+      Didit_Verify_Lock::with(Didit_Verify_Actions::order_lock($order_id), function () use ($order_id, $session_id, $report, $grant_status) {
+        $order = Didit_Verify_Actions::fresh_order($order_id);
+        if ($order && (string) $order->get_meta('_didit_session_id') === $session_id) {
+          if (is_array($report)) {
+            $order->update_meta_data(Didit_Verify_Report::META, $report);
+            $order->save();
+          }
+          $this->wc_apply_verification_to_order($order, $grant_status, 'verified-server');
         }
-        $this->wc_apply_verification_to_order($order, $grant_status, 'verified-server');
-      }
+      }, null, 200);
     }
     if ($transition && in_array($grant_status, ['Approved', 'Declined'], true)) {
       do_action('didit_verification_completed', $user_id, $session_id, $grant_status);
@@ -2809,6 +2906,32 @@ final class Didit_Verify
     return 'redirect' === get_option('didit_display_mode', 'modal') ? ' data-display="redirect"' : '';
   }
 
+  /**
+   * The checkout button. With $approved (this browser's approved checkout session) it
+   * renders as done and carries the session, which the script copies into the classic
+   * field and the block checkout's data.
+   */
+  private function checkout_button(string $text, string $success, string $attrs, string $approved): string
+  {
+    if ('' !== $approved) {
+      return sprintf(
+        '<button type="button" class="didit-verify-btn didit-verified" disabled data-text="%1$s" data-success="%2$s" data-wc="1" data-placement="checkout" data-session-id="%3$s"%4$s>%5$s</button>',
+        esc_attr($text),
+        esc_attr($success),
+        esc_attr($approved),
+        $attrs,
+        esc_html($success)
+      );
+    }
+    return sprintf(
+      '<button type="button" class="didit-verify-btn" data-text="%1$s" data-success="%2$s" data-wc="1" data-placement="checkout"%3$s>%4$s</button>',
+      esc_attr($text),
+      esc_attr($success),
+      $attrs,
+      esc_html($text)
+    );
+  }
+
   public function wc_checkout_field()
   {
     if ('checkout' !== $this->wc_mode() || !$this->wc_cart_requires_verification()) {
@@ -2821,17 +2944,15 @@ final class Didit_Verify
     $button_attrs = $this->button_attributes($is_embedded);
     $btn_text = $this->btn_text();
     $btn_success = $this->btn_success_text();
+    $approved = $this->visitor_checkout_approval();
     ?>
     <div id="didit-wc-verify" class="didit-verify-wrap didit-wc-verification">
       <h3 style="margin-top:0;"><?php echo esc_html($this->wc_box_title()); ?></h3>
       <p class="didit-verification-description">
         <?php echo esc_html($this->wc_checkout_text()); ?>
       </p>
-      <button type="button" class="didit-verify-btn" data-text="<?php echo esc_attr($btn_text); ?>"
-        data-success="<?php echo esc_attr($btn_success); ?>" data-wc="1" data-placement="checkout" <?php echo $button_attrs; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- fixed attribute strings from button_attributes(). ?>>
-        <?php echo esc_html($btn_text); ?>
-      </button>
-      <input type="hidden" name="didit_session_id" id="didit_session_id" value="" />
+      <?php echo $this->checkout_button($btn_text, $btn_success, $button_attrs, $approved); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in checkout_button(). ?>
+      <input type="hidden" name="didit_session_id" id="didit_session_id" value="<?php echo esc_attr($approved); ?>" />
       <?php if ($is_embedded): ?>
         <div class="didit-embed-container" id="didit-wc-embed"></div>
       <?php endif; ?>
@@ -2844,9 +2965,10 @@ final class Didit_Verify
     if ('checkout' !== $this->wc_mode() || !$this->wc_cart_requires_verification()) {
       return;
     }
-    $session_id = isset($_POST['didit_session_id']) ? sanitize_text_field(wp_unslash($_POST['didit_session_id'])) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the checkout nonce; the value is checked against this browser's session.
+    $posted = isset($_POST['didit_session_id']) ? sanitize_text_field(wp_unslash($_POST['didit_session_id'])) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the checkout nonce; the value is checked against this browser's session.
+    $this->checkout_session = $this->approved_checkout_session($posted);
 
-    if (!$this->checkout_session_is_approved($session_id)) {
+    if ('' === $this->checkout_session) {
       wc_add_notice(
         __('Please complete identity verification before placing your order.', 'didit-verify'),
         'error'
@@ -2857,7 +2979,7 @@ final class Didit_Verify
   public function wc_save_order_meta($order_id)
   {
     // phpcs:ignore WordPress.Security.NonceVerification.Missing
-    $session_id = sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? ''));
+    $session_id = $this->checkout_session ?: $this->checkout_session_for_request(sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? '')));
     $order = wc_get_order($order_id);
     if ($order && $session_id) {
       $this->attach_checkout_session($order, $session_id);
@@ -2879,13 +3001,20 @@ final class Didit_Verify
     Didit_Verify_Actions::render_order_results($order);
   }
 
+  /**
+   * WordPress runs erasers in list order. WooCommerce's order eraser anonymises the
+   * billing email this eraser uses to find guest orders, so Didit's eraser goes first.
+   */
   public function register_eraser($erasers)
   {
-    $erasers['didit-verify'] = [
-      'eraser_friendly_name' => __('Didit verification', 'didit-verify'),
-      'callback' => [$this, 'erase_personal_data'],
-    ];
-    return $erasers;
+    $erasers = is_array($erasers) ? $erasers : [];
+    unset($erasers['didit-verify']);
+    return [
+      'didit-verify' => [
+        'eraser_friendly_name' => __('Didit verification', 'didit-verify'),
+        'callback' => [$this, 'erase_personal_data'],
+      ],
+    ] + $erasers;
   }
 
   /**
@@ -2893,7 +3022,9 @@ final class Didit_Verify
    * account or to their orders (current and superseded), the verification status and
    * check summaries on their account and on every order placed with their email or
    * account (guest orders included), the plugin's result notes on those orders, and
-   * their sign-in link. Verification data held by Didit is deleted from the Didit Console.
+   * their sign-in link. Each verification, AML screening and phone or email check is
+   * first deleted at Didit through the API (as a privacy erasure); a local record goes
+   * once Didit confirms, so a failed call can be finished by running the erasure again.
    * Orders are processed in pages, as WordPress asks erasers to do.
    */
   public function erase_personal_data($email, $page = 1)
@@ -2903,6 +3034,7 @@ final class Didit_Verify
     $user = get_user_by('email', $email);
     $user_id = $user ? (int) $user->ID : 0;
     $removed = false;
+    $retained = false;
 
     // Progress is kept between eraser pages: first the orders, 50 per page, then the
     // stored sessions, one bounded batch per page from where the previous page stopped.
@@ -2927,15 +3059,22 @@ final class Didit_Verify
       }
       foreach ($orders as $order) {
         $state['order_ids'][] = (int) $order->get_id();
-        $removed = $this->erase_order_results($order) || $removed;
+        $erased = $this->erase_order_results($order);
+        $removed = $erased['removed'] || $removed;
+        $retained = $erased['retained'] || $retained;
       }
       $state['order_page']++;
       $state['orders_done'] = count($orders) < $per_page;
     }
 
     if (1 === $page && $user_id) {
-      foreach ($this->didit_user_meta_keys($user_id) as $key) {
-        $removed = delete_user_meta($user_id, $key) || $removed;
+      if (Didit_Verify_Api::delete_sessions($this->user_didit_session_ids($user_id))) {
+        // Kept until Didit confirms, so running the erasure again can finish the job.
+        $retained = true;
+      } else {
+        foreach ($this->didit_user_meta_keys($user_id) as $key) {
+          $removed = delete_user_meta($user_id, $key) || $removed;
+        }
       }
     }
 
@@ -2944,6 +3083,7 @@ final class Didit_Verify
       if ($user_id || $state['order_ids']) {
         $batch = $this->erase_session_records($user_id, $state['order_ids'], $state['cursor']);
         $removed = $batch['removed'] || $removed;
+        $retained = $batch['retained'] || $retained;
         $state['cursor'] = $batch['cursor'];
         $done = $batch['done'];
       } else {
@@ -2956,12 +3096,35 @@ final class Didit_Verify
       set_transient($state_key, $state, DAY_IN_SECONDS);
     }
 
+    $messages = [];
+    if ($removed) {
+      $messages[] = __('Didit verification results were deleted from this site and from Didit.', 'didit-verify');
+    }
+    if ($retained) {
+      $messages[] = __('Didit did not confirm the deletion of some verifications (check the API key and the connection to Didit). Run this erasure again to finish deleting them.', 'didit-verify');
+    }
     return [
       'items_removed' => $removed,
-      'items_retained' => false,
-      'messages' => $removed ? [__('Didit verification results were deleted from this site. Delete the verification in the Didit Console to remove it from Didit.', 'didit-verify')] : [],
+      'items_retained' => $retained,
+      'messages' => $messages,
       'done' => $done,
     ];
+  }
+
+  /** The Didit session IDs the user's account points to, current and earlier. */
+  private function user_didit_session_ids(int $user_id): array
+  {
+    $ids = [];
+    foreach (['_didit_session_id', '_didit_pending_session_id', '_didit_confirmed_session_id', '_didit_kyb_pending_session_id', '_didit_kyb_session_id'] as $key) {
+      $ids[] = (string) get_user_meta($user_id, $key, true);
+    }
+    foreach (['_didit_workflow_sessions', '_didit_placement_sessions', '_didit_approved_workflows'] as $key) {
+      $map = get_user_meta($user_id, $key, true);
+      foreach (is_array($map) ? $map : [] as $id) {
+        $ids[] = (string) $id;
+      }
+    }
+    return array_values(array_unique(array_filter($ids, [$this, 'valid_session_id'])));
   }
 
   /** Every user meta key this plugin wrote for the user (all start with _didit). */
@@ -2993,19 +3156,64 @@ final class Didit_Verify
     return array_values(array_unique(array_filter($keys)));
   }
 
-  /** Remove the Didit results stored on an order, and the plugin's notes on it. */
-  private function erase_order_results($order): bool
+  /**
+   * Remove the Didit results stored on an order, and the plugin's notes on it, after
+   * Didit confirms it deleted the order's sessions, screenings and contact checks.
+   *
+   * @return array{removed: bool, retained: bool}
+   */
+  private function erase_order_results($order): array
   {
-    $removed = false;
-    $sessions = [(string) $order->get_meta('_didit_session_id'), (string) $order->get_meta('_didit_confirmed_session_id')];
+    $order_id = (int) $order->get_id();
+    $result = ['removed' => false, 'retained' => false];
     // A screening still queued would send the billing name to Didit and store a new
     // result after this erasure, so it is cancelled first.
-    Didit_Verify_Actions::cancel_screening((int) $order->get_id());
+    Didit_Verify_Actions::cancel_screening($order_id);
+    // Deleted at Didit before the order's lock is taken (the calls can be slow); IDs a
+    // check in flight adds meanwhile are deleted under the lock below.
+    if (Didit_Verify_Api::delete_sessions(Didit_Verify_Actions::didit_ids($order))) {
+      $result['retained'] = true;
+      return $result;
+    }
+    $sessions = [];
+    // Under the order's lock, which screenings, contact checks and confirmations take to
+    // write their result: one finishing now either lands before this and is erased, or
+    // after it and finds its request gone.
+    $work = function () use ($order_id, $order, &$result, &$sessions) {
+      $order = Didit_Verify_Actions::fresh_order($order_id) ?: $order;
+      if (Didit_Verify_Api::delete_sessions(Didit_Verify_Actions::didit_ids($order))) {
+        $result['retained'] = true;
+        return;
+      }
+      $sessions = [(string) $order->get_meta('_didit_session_id'), (string) $order->get_meta('_didit_confirmed_session_id')];
+      $result['removed'] = $this->erase_order_meta($order);
+    };
+    if (null === Didit_Verify_Lock::with(Didit_Verify_Actions::order_lock($order_id), function () use ($work) {
+      $work();
+      return true;
+    }, null, 200)) {
+      // Erasure is not skipped because a writer holds the lock for long.
+      $work();
+    }
+    foreach (array_unique(array_filter($sessions)) as $session_id) {
+      $record = $this->stored_session($session_id);
+      if (is_array($record)) {
+        $this->delete_session_record($session_id, $record);
+        $result['removed'] = true;
+      }
+    }
+    return $result;
+  }
+
+  /** Called with the order lock held. */
+  private function erase_order_meta($order): bool
+  {
+    $removed = false;
     $keys = ['_didit_session_id', '_didit_session_url', '_didit_status', '_didit_confirmed_session_id', '_didit_verified_at', Didit_Verify_Report::META,
-      '_didit_aml', '_didit_aml_requested', '_didit_aml_runs', '_didit_hold_reasons', Didit_Verify_Actions::hold_key('identity'), Didit_Verify_Actions::hold_key('aml'),
+      '_didit_aml', '_didit_aml_requested', '_didit_aml_runs', '_didit_aml_request_ids', '_didit_hold_reasons', Didit_Verify_Actions::hold_key('identity'), Didit_Verify_Actions::hold_key('aml'),
       '_didit_held', '_didit_held_from', '_didit_hold_released', '_didit_reminder_count'];
     foreach (['phone', 'email'] as $channel) {
-      foreach (['status', 'verified_hash', 'sent_hash'] as $suffix) {
+      foreach (['status', 'verified_hash', 'sent_hash', 'request_ids', 'in_flight'] as $suffix) {
         $keys[] = '_didit_' . $channel . '_' . $suffix;
       }
     }
@@ -3031,13 +3239,6 @@ final class Didit_Verify
     if (method_exists('Didit_Verify_Actions', 'delete_result_notes')) {
       $removed = Didit_Verify_Actions::delete_result_notes((int) $order->get_id()) > 0 || $removed;
     }
-    foreach (array_unique(array_filter($sessions)) as $session_id) {
-      $record = $this->stored_session($session_id);
-      if (is_array($record)) {
-        $this->delete_session_record($session_id, $record);
-        $removed = true;
-      }
-    }
     return $removed;
   }
 
@@ -3046,12 +3247,12 @@ final class Didit_Verify
    * superseded attempts that no pointer leads to any more. One call reads one batch,
    * from $cursor on, so an eraser page does bounded work on a large store.
    *
-   * @return array{removed: bool, cursor: string, done: bool}
+   * @return array{removed: bool, retained: bool, cursor: string, done: bool}
    */
   private function erase_session_records(int $user_id, array $order_ids, string $cursor = ''): array
   {
     global $wpdb;
-    $result = ['removed' => false, 'cursor' => $cursor, 'done' => true];
+    $result = ['removed' => false, 'retained' => false, 'cursor' => $cursor, 'done' => true];
     if (!isset($wpdb) || !is_object($wpdb) || !method_exists($wpdb, 'get_results')) {
       return $result;
     }
@@ -3073,9 +3274,24 @@ final class Didit_Verify
       $mine = ($user_id && ((int) ($record['user_id'] ?? 0) === $user_id || (int) ($record['consumed_user_id'] ?? 0) === $user_id))
         || ($order_ids && (in_array((int) ($record['order_id'] ?? 0), $order_ids, true) || in_array((int) ($record['consumed_order_id'] ?? 0), $order_ids, true)));
       if ($mine) {
-        delete_option($name);
-        // The option name carries the session ID's hash, so only this session's pointers go.
-        $this->forget_visitor_pointers($record, substr($name, strlen('didit_bound_')));
+        // Records since 0.4.0 keep their session ID: Didit deletes the session first.
+        // Older records are reached through the account's and orders' IDs deleted above.
+        $session_id = (string) ($record['session_id'] ?? '');
+        if ('' !== $session_id && !Didit_Verify_Api::delete_session($session_id)) {
+          $result['retained'] = true;
+          continue;
+        }
+        // The option name carries the session ID's hash: it names the session's lock and
+        // selects only this session's pointers.
+        $session_hash = substr($name, strlen('didit_bound_'));
+        $erase = function () use ($name, $record, $session_hash) {
+          delete_option($name);
+          $this->forget_visitor_pointers($record, $session_hash);
+          return true;
+        };
+        if (null === Didit_Verify_Lock::with($this->session_lock_for_hash($session_hash), $erase, null, 200)) {
+          $erase();
+        }
         $result['removed'] = true;
       }
     }
@@ -3083,10 +3299,17 @@ final class Didit_Verify
     return $result;
   }
 
+  /** Under the session's lock, so a confirmation in flight cannot write the record back. */
   private function delete_session_record(string $session_id, array $record)
   {
-    delete_option($this->session_key($session_id));
-    $this->forget_visitor_pointers($record, hash('sha256', $session_id));
+    $erase = function () use ($session_id, $record) {
+      delete_option($this->session_key($session_id));
+      $this->forget_visitor_pointers($record, hash('sha256', $session_id));
+      return true;
+    };
+    if (null === Didit_Verify_Lock::with($this->session_lock($session_id), $erase, null, 200)) {
+      $erase();
+    }
   }
 
   /**
@@ -3103,7 +3326,7 @@ final class Didit_Verify
     $erased = function ($id) use ($session_hash) {
       return is_string($id) && '' !== $id && hash_equals($session_hash, hash('sha256', $id));
     };
-    foreach ([$this->resume_key($owner), $this->registration_key($owner)] as $key) {
+    foreach ([$this->resume_key($owner), $this->registration_key($owner), $this->checkout_key($owner)] as $key) {
       if ($erased(get_option($key, ''))) {
         delete_option($key);
       }
@@ -3277,20 +3500,29 @@ final class Didit_Verify
    */
   public function wc_maybe_hold_order($order_id, $from, $to, $order)
   {
-    if (
-      in_array($to, ['processing', 'completed'], true)
-      && get_option('didit_wc_hold', false) && 'after_purchase' === $this->wc_mode()
-      && $order->get_meta('_didit_requires_verification')
-      && 'Approved' !== $this->confirmed_order_status($order)
-      && !$order->get_meta('_didit_hold_released')
-    ) {
-      Didit_Verify_Actions::add_hold_reason($order, 'identity');
-      $order->save();
-    } elseif ('Approved' === $this->confirmed_order_status($order) && in_array('identity', Didit_Verify_Actions::hold_reasons($order), true)) {
-      Didit_Verify_Actions::remove_hold_reason($order, 'identity');
-      $order->save();
+    // Under the order's lock, like every other writer of Didit's hold reasons.
+    $work = function () use ($order_id, $from, $to, $order) {
+      if (
+        in_array($to, ['processing', 'completed'], true)
+        && get_option('didit_wc_hold', false) && 'after_purchase' === $this->wc_mode()
+        && $order->get_meta('_didit_requires_verification')
+        && 'Approved' !== $this->confirmed_order_status($order)
+      ) {
+        // Refused once the store released Didit's hold on the order.
+        if (Didit_Verify_Actions::add_hold_reason($order, 'identity')) {
+          $order->save();
+        }
+      } elseif ('Approved' === $this->confirmed_order_status($order) && in_array('identity', Didit_Verify_Actions::hold_reasons($order), true)) {
+        Didit_Verify_Actions::remove_hold_reason($order, 'identity');
+        $order->save();
+      }
+      Didit_Verify_Actions::enforce_holds($order_id, $from, $to, $order);
+      return true;
+    };
+    // A lock that stays busy must not skip the hold: it is then applied without it.
+    if (!Didit_Verify_Lock::with(Didit_Verify_Actions::order_lock((int) $order_id), $work, false, 200)) {
+      $work();
     }
-    Didit_Verify_Actions::enforce_holds($order_id, $from, $to, $order);
   }
 
   public function wc_email_verification_link($order, $sent_to_admin, $plain_text, $email)
@@ -3400,6 +3632,7 @@ final class Didit_Verify
     $button_attrs = $this->button_attributes($is_embedded);
     $btn_text = $this->btn_text();
     $btn_success = $this->btn_success_text();
+    $approved = $this->visitor_checkout_approval();
 
     ob_start();
     ?>
@@ -3408,10 +3641,7 @@ final class Didit_Verify
       <p class="didit-verification-description">
         <?php echo esc_html($this->wc_checkout_text()); ?>
       </p>
-      <button type="button" class="didit-verify-btn" data-text="<?php echo esc_attr($btn_text); ?>"
-        data-success="<?php echo esc_attr($btn_success); ?>" data-wc="1" data-placement="checkout"<?php echo $button_attrs; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- fixed attribute strings from button_attributes(). ?>>
-        <?php echo esc_html($btn_text); ?>
-      </button>
+      <?php echo $this->checkout_button($btn_text, $btn_success, $button_attrs, $approved); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in checkout_button(). ?>
       <?php if ($is_embedded): ?>
         <div class="didit-embed-container" id="didit-wc-embed"></div>
       <?php endif; ?>
@@ -3446,9 +3676,9 @@ final class Didit_Verify
 
     $raw = WP_REST_Server::get_raw_data();
     $body = json_decode($raw, true);
-    $session_id = $body['extensions']['didit-verify']['sessionId'] ?? '';
+    $session_id = $this->approved_checkout_session($body['extensions']['didit-verify']['sessionId'] ?? '');
 
-    if (!$this->checkout_session_is_approved($session_id)) {
+    if ('' === $session_id) {
       return new WP_Error(
         'didit_verification_required',
         __('Please complete identity verification before placing your order.', 'didit-verify'),

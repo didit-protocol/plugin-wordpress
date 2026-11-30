@@ -54,4 +54,66 @@ final class Didit_Verify_Api
     }
     return $data;
   }
+
+  /** Session IDs this request already deleted at Didit, so one erasure never asks twice. */
+  private static $deleted = [];
+
+  /**
+   * Delete one Didit session (a verification, an AML screening or a phone or email
+   * check: each is stored at Didit as a session) as a privacy erasure, which also purges
+   * any face template kept for the person. Returns true once Didit confirms the session
+   * no longer exists (deleted now, or already gone), false when that is not confirmed.
+   */
+  public static function delete_session(string $session_id): bool
+  {
+    if (1 !== preg_match('/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i', $session_id)) {
+      return true;
+    }
+    if (isset(self::$deleted[$session_id])) {
+      return true;
+    }
+    $api_key = (string) get_option('didit_api_key', '');
+    if ('' === $api_key || !function_exists('wp_remote_request')) {
+      return false;
+    }
+    $response = wp_remote_request(self::BASE_URL . '/v3/session/' . rawurlencode($session_id) . '/delete/', [
+      'method' => 'DELETE',
+      'headers' => [
+        'x-api-key' => $api_key,
+        'Accept' => 'application/json',
+        'Content-Type' => 'application/json',
+        // A retry after a lost response gets the first answer instead of a 404.
+        'Idempotency-Key' => substr(hash('sha256', home_url('/') . '|erase|' . $session_id), 0, 64),
+      ],
+      'body' => wp_json_encode(['deletion_instruction' => 'privacy_erasure']),
+      'timeout' => 20,
+    ]);
+    if (is_wp_error($response) || !is_array($response)) {
+      return false;
+    }
+    $code = (int) wp_remote_retrieve_response_code($response);
+    // 404: no session with this ID exists any more at Didit.
+    if (in_array($code, [200, 202, 204, 404], true)) {
+      self::$deleted[$session_id] = true;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Delete several sessions at Didit. Returns the IDs Didit did not confirm as deleted.
+   *
+   * @param string[] $session_ids
+   * @return string[]
+   */
+  public static function delete_sessions(array $session_ids): array
+  {
+    $failed = [];
+    foreach (array_unique(array_filter(array_map('strval', $session_ids))) as $session_id) {
+      if (!self::delete_session($session_id)) {
+        $failed[] = $session_id;
+      }
+    }
+    return $failed;
+  }
 }

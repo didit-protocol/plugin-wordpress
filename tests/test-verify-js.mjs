@@ -54,11 +54,16 @@ class El {
   closest(sel) { let e = this; while (e) { if (e.matches && e.matches(sel)) return e; e = e.parentNode; } return null; }
 }
 
-function page({ url = 'https://shop.test/checkout/', storage = {}, display = '', queued = [] } = {}) {
+// checkoutApproved: the session the server renders on a checkout button it already shows
+// as verified (this browser's approved checkout session). blocks: a block checkout, whose
+// session travels in the checkout data store instead of a form field.
+function page({ url = 'https://shop.test/checkout/', storage = {}, display = '', queued = [], checkoutApproved = '', blocks = false } = {}) {
   const body = new El('body');
   const checkoutWrap = body.append(new El('div', { class: 'didit-verify-wrap' }));
-  checkoutWrap.append(new El('input', { id: 'didit_session_id', name: 'didit_session_id' }));
-  const checkoutBtn = checkoutWrap.append(new El('button', { class: 'didit-verify-btn', data: { wc: '1', placement: 'checkout', text: 'Verify', success: 'Verified', ...(display ? { display } : {}) } }));
+  if (!blocks) checkoutWrap.append(new El('input', { id: 'didit_session_id', name: 'didit_session_id' }));
+  const checkoutData = { wc: '1', placement: 'checkout', text: 'Verify', success: 'Verified', ...(display ? { display } : {}), ...(checkoutApproved ? { sessionId: checkoutApproved } : {}) };
+  const checkoutBtn = checkoutWrap.append(new El('button', { class: 'didit-verify-btn' + (checkoutApproved ? ' didit-verified' : ''), data: checkoutData }));
+  if (checkoutApproved) checkoutBtn.disabled = true;
   const reg = body.append(new El('div', { class: 'didit-registration' }));
   const regWrap = reg.append(new El('div', { class: 'didit-verify-wrap' }));
   const regBtn = regWrap.append(new El('button', { class: 'didit-verify-btn', data: { placement: 'registration', text: 'Verify account', success: 'Verified', ...(display ? { display } : {}) } }));
@@ -95,12 +100,16 @@ function page({ url = 'https://shop.test/checkout/', storage = {}, display = '',
     const data = replies.shift();
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
   };
-  const context = { window, document, fetch, URL, JSON, CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o && o.detail; } }, console };
+  const extensionData = [];
+  const wp = blocks ? { data: { dispatch: () => ({ setExtensionData: (ns, data) => extensionData.push([ns, data]) }), select: () => null } } : undefined;
+  if (wp) window.wp = wp;
+  const context = { window, document, fetch, URL, JSON, CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o && o.detail; } }, console, ...(wp ? { wp } : {}) };
   vm.createContext(context);
   vm.runInContext(source, context);
   const click = (btn) => { for (const f of listeners.click || []) f({ target: btn, preventDefault() {} }); };
   return {
     window, document, store, sdk, replies, requests, click, checkoutBtn, regBtn,
+    extensionData,
     checkoutField: () => document.getElementById('didit_session_id').value,
     regField: () => reg.querySelector('input[name="didit_registration_session_id"]').value,
     complete: (result) => window.DiditSDK.DiditSdk.shared.onComplete(result),
@@ -208,6 +217,31 @@ async function verify(p, btn, sessionId) {
   check(p.checkoutField() === S1, 'a bare session ID stored by an earlier version still returns to the first button');
 }
 
+// Two hosted redirects on one checkout page: checkout first, then registration. Each
+// navigation is a fresh page load; the second one comes back from registration.
+for (const blocks of [false, true]) {
+  const kind = blocks ? 'block' : 'classic';
+  const first = page({
+    url: 'https://shop.test/checkout/?verificationSessionId=' + S1 + '&status=Approved', display: 'redirect', blocks,
+    storage: { diditPendingSessionId: JSON.stringify({ id: S1, placement: 'checkout' }) }, queued: [{ status: 'Approved', sessionId: S1 }],
+  });
+  await flush(); await flush(); await flush();
+  const firstProof = blocks ? first.extensionData.map((e) => e[1].sessionId).pop() : first.checkoutField();
+  check(firstProof === S1, kind + ' checkout, first return: the checkout session is confirmed');
+  first.replies.push({ url: 'https://verify.test/reg', sessionId: S2 });
+  first.click(first.regBtn);
+  await flush(); await flush();
+  check(first.window.assigned === 'https://verify.test/reg', kind + ' checkout: registration leaves for the hosted page (second redirect)');
+  // The server renders the checkout as verified with this browser's approved session.
+  const second = page({
+    url: 'https://shop.test/checkout/?verificationSessionId=' + S2 + '&status=Approved', display: 'redirect', blocks,
+    storage: { ...first.store }, queued: [{ status: 'Approved', sessionId: S2 }], checkoutApproved: S1,
+  });
+  await flush(); await flush(); await flush();
+  const proof = blocks ? second.extensionData.filter((e) => e[0] === 'didit-verify').map((e) => e[1].sessionId).filter(Boolean).pop() : second.checkoutField();
+  check(proof === S1, kind + ' checkout, second return: the checkout session is still sent with the order');
+  check(second.regField() === S2 && second.checkoutBtn.classList.contains('didit-verified'), kind + ' checkout, second return: registration is confirmed and checkout stays verified');
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
