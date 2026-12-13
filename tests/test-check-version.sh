@@ -2,6 +2,11 @@
 # The release check refuses a tag that does not match the plugin version.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if ! grep -Eq '^[[:space:]]*[*][[:space:]]*Plugin Name:[[:space:]]*Didit$' didit-verify.php || [ "$(head -n1 readme.txt)" != "=== Didit ===" ]; then
+  echo "FAIL the installed plugin and directory listing must both be named Didit"
+  exit 1
+fi
+echo "PASS the installed plugin and directory listing are named Didit"
 version=$(sed -n "s/^define('DIDIT_VERIFY_VERSION',[[:space:]]*'\([^']*\)');.*/\1/p" didit-verify.php)
 if ! bin/check-version.sh "v$version" >/dev/null; then echo "FAIL the matching tag v$version was refused"; exit 1; fi
 echo "PASS the matching tag v$version is accepted"
