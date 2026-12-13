@@ -1,4 +1,4 @@
-# Didit Verify — WordPress Plugin
+# Didit — WordPress Plugin
 
 Identity verification for WordPress & WooCommerce using the [Didit SDK](https://didit.me).
 
@@ -21,7 +21,7 @@ Identity verification for WordPress & WooCommerce using the [Didit SDK](https://
 
 ## Install
 
-Install from WordPress: **Plugins > Add New**, search for **Didit Verify**, then **Install Now** and **Activate**.
+Install from WordPress: **Plugins > Add New**, search for **Didit**, then **Install Now** and **Activate**.
 Then configure it in **Settings > Didit Verify** (see [Configure](#3-configure)).
 The Quick Start below is for working on the plugin itself.
 
@@ -67,7 +67,7 @@ Open <http://localhost:8080> and complete the WordPress setup wizard.
 
 ### 2. Activate the plugin
 
-**Plugins → Didit Verify → Activate**
+**Plugins → Didit → Activate**
 
 ### 3. Configure
 
