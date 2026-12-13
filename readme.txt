@@ -1,10 +1,10 @@
-=== Didit Verify ===
+=== Didit ===
 Contributors: alexdidit
 Tags: kyc, identity verification, age verification, woocommerce, aml
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.4.0
+Stable tag: 0.4.1
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -12,7 +12,7 @@ Identity verification (KYC), age verification and AML screening for WordPress an
 
 == Description ==
 
-Didit Verify adds identity verification to WordPress and WooCommerce. You build the checks in the Didit Console as a workflow, and the plugin runs that workflow wherever you need it: at registration, at checkout, on age-restricted products, in My Account, or for business customers.
+Didit adds identity verification to WordPress and WooCommerce. You build the checks in the Didit Console as a workflow, and the plugin runs that workflow wherever you need it: at registration, at checkout, on age-restricted products, in My Account, or for business customers.
 
 **Workflows, not one check per plugin**
 
@@ -72,7 +72,7 @@ No data is sent to Didit until the site administrator configures the plugin. Ide
 
 == Installation ==
 
-1. In WordPress, go to **Plugins > Add New**, search for **Didit Verify**, then click **Install Now** and **Activate**.
+1. In WordPress, go to **Plugins > Add New**, search for **Didit**, then click **Install Now** and **Activate**.
 2. Create a free account at [business.didit.me](https://business.didit.me) and build a workflow with the checks you need.
 3. In **Settings > Didit Verify**, choose **API Session** mode and paste your API key and default Workflow ID from the Didit Console.
 4. Under **Workflows and placements**, choose a workflow for each place where you want verification, and switch on the placements you use.
@@ -144,6 +144,9 @@ When the camera cannot start inside a frame, for example the liveness step on so
 6. Sign in with Didit on the WordPress login page.
 
 == Changelog ==
+
+= 0.4.1 =
+* Renamed the plugin from Didit Verify to Didit. Existing installations update as usual.
 
 = 0.4.0 =
 * New: the settings page lists your Didit workflows and the checks each one runs, and you choose a workflow per placement: registration, checkout, age-restricted products and categories, My Account re-verification and business customers (KYB).
