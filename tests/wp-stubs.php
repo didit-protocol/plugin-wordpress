@@ -48,6 +48,7 @@ function shortcode_atts($pairs, $atts) { return array_merge($pairs, (array) $att
 function selected($a, $b, $echo = true) { $out = ((string) $a === (string) $b) ? ' selected="selected"' : ''; if ($echo) { echo $out; } return $out; }
 // Tests may set $GLOBALS['didit_test_filters'][$hook] = callable to stand in for a hooked filter.
 function apply_filters($hook, $value, ...$args) { $cb = $GLOBALS['didit_test_filters'][$hook] ?? null; return is_callable($cb) ? $cb($value, ...$args) : $value; }
+function wp_salt($scheme) { return 'test-only-' . $scheme; }
 function home_url($path = '') { return 'https://example.test/' . ltrim($path, '/'); }
 function wp_parse_url($url, $component = -1) { return parse_url($url, $component); }
 function rest_url($path = '') { return 'https://example.test/wp-json/' . ltrim($path, '/'); }
