@@ -272,7 +272,7 @@ The **Vendor Data** field tells Didit which user each verification belongs to, e
 | **Custom prefix + User ID** | `{prefix}{id}` | `mystore-42` |
 | **None** | (omitted) | — |
 
-For guest users (when "Require Login" is off), the plugin falls back to `guest-{ip_hash}`.
+For guests, the default mode sends `guest-{browser_hash}`. Custom mode adds the configured prefix. The hash stays the same for retries with the same verification cookie and site salt. User Email and None omit vendor data for guests. After purchase, guest verification uses `order-{id}` in all modes.
 
 ### Data sent to Didit (API mode)
 

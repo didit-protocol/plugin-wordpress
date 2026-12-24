@@ -1126,7 +1126,7 @@ final class Didit_Verify
     $owner = $this->verification_owner(true);
     $body = ['workflow_id' => $workflow_id];
 
-    $vendor_data = $this->resolve_vendor_data();
+    $vendor_data = $this->resolve_vendor_data($owner);
     $callback_url = get_option('didit_callback_url', '');
     $callback_method = get_option('didit_callback_method', '');
 
@@ -2546,30 +2546,29 @@ final class Didit_Verify
       : $order->get_checkout_order_received_url();
   }
 
-  private function resolve_vendor_data(): string
+  private function resolve_vendor_data(string $owner): string
   {
     $mode = get_option('didit_vendor_data_mode', 'user_id');
     $prefix = get_option('didit_vendor_data_prefix', '');
 
+    // Keep retries stable without sending the browser's local ownership key to Didit.
+    if (!is_user_logged_in()) {
+      if (!in_array($mode, ['user_id', 'custom'], true)) {
+        return '';
+      }
+      $guest = 'guest-' . hash_hmac('sha256', 'didit-guest|' . $owner, wp_salt('auth'));
+      return 'custom' === $mode ? $prefix . $guest : $guest;
+    }
+
     switch ($mode) {
       case 'user_id':
-        if (is_user_logged_in()) {
-          return 'wp-' . get_current_user_id();
-        }
-        $ip = sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'] ?? ''));
-        return 'guest-' . substr(md5($ip), 0, 12);
+        return 'wp-' . get_current_user_id();
 
       case 'user_email':
-        if (is_user_logged_in()) {
-          return wp_get_current_user()->user_email;
-        }
-        return '';
+        return wp_get_current_user()->user_email;
 
       case 'custom':
-        if (is_user_logged_in()) {
-          return $prefix . get_current_user_id();
-        }
-        return $prefix . 'guest';
+        return $prefix . get_current_user_id();
 
       case 'none':
       default:
