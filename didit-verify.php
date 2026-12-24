@@ -3,7 +3,7 @@
  * Plugin Name: Didit
  * Plugin URI:  https://github.com/didit-protocol/plugin-wordpress
  * Description: Identity verification for WordPress & WooCommerce using the Didit SDK.
- * Version:     0.4.1
+ * Version:     0.4.2
  * Author:      Didit
  * Author URI:  https://didit.me
  * License:     GPL-2.0-or-later
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
   exit;
 }
 
-define('DIDIT_VERIFY_VERSION', '0.4.1');
+define('DIDIT_VERIFY_VERSION', '0.4.2');
 define('DIDIT_VERIFY_URL', plugin_dir_url(__FILE__));
 define('DIDIT_API_URL', 'https://verification.didit.me/v3/session/');
 
@@ -2861,7 +2861,7 @@ final class Didit_Verify
       add_action('woocommerce_checkout_update_order_meta', [$this, 'wc_save_order_meta']);
 
       add_filter('render_block_woocommerce/checkout-actions-block', [$this, 'wc_block_checkout_field']);
-      add_filter('rest_authentication_errors', [$this, 'wc_block_validate_checkout']);
+      add_action('woocommerce_store_api_checkout_update_order_from_request', [$this, 'wc_block_validate_checkout'], 10, 2);
       add_action('woocommerce_store_api_checkout_order_processed', [$this, 'wc_block_save_order_meta']);
     }
 
@@ -2977,8 +2977,10 @@ final class Didit_Verify
 
   public function wc_save_order_meta($order_id)
   {
+    $session_id = $this->checkout_session;
+    $this->checkout_session = '';
     // phpcs:ignore WordPress.Security.NonceVerification.Missing
-    $session_id = $this->checkout_session ?: $this->checkout_session_for_request(sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? '')));
+    $session_id = $session_id ?: $this->checkout_session_for_request(sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? '')));
     $order = wc_get_order($order_id);
     if ($order && $session_id) {
       $this->attach_checkout_session($order, $session_id);
@@ -3651,51 +3653,78 @@ final class Didit_Verify
     return $verification_html . $block_content;
   }
 
-  public function wc_block_validate_checkout($result)
+  private function wc_block_requires_verification($order): bool
   {
-    if (is_wp_error($result)) {
-      return $result;
-    }
     if ('checkout' !== $this->wc_mode()) {
-      return $result;
+      return false;
+    }
+    if (is_object($order) && method_exists($order, 'get_meta') && 'Approved' === $this->confirmed_order_status($order)) {
+      return false;
+    }
+    if (is_object($order) && method_exists($order, 'get_items')) {
+      $items = $order->get_items();
+      if (!empty($items)) {
+        return $this->wc_order_requires_verification($order);
+      }
+    }
+    return $this->wc_cart_requires_verification();
+  }
+
+  private function wc_block_throw_verification_required()
+  {
+    $message = __('Please complete identity verification before placing your order.', 'didit-verify');
+    if (class_exists('\Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
+      throw new \Automattic\WooCommerce\StoreApi\Exceptions\RouteException(
+        'didit_verification_required',
+        $message,
+        403
+      );
+    }
+    throw new \RuntimeException($message, 403);
+  }
+
+  public function wc_block_validate_checkout($order, $request = null)
+  {
+    $this->block_session_id = '';
+    if (!$this->wc_block_requires_verification($order)) {
+      return;
     }
 
-    if (!isset($_SERVER['REQUEST_METHOD']) || 'POST' !== $_SERVER['REQUEST_METHOD']) {
-      return $result;
+    $extensions = null;
+    if (is_object($request) && method_exists($request, 'get_param')) {
+      $extensions = $request->get_param('extensions');
+    }
+    if (!is_array($extensions) && is_object($request) && method_exists($request, 'get_json_params')) {
+      $json = $request->get_json_params();
+      if (is_array($json)) {
+        $extensions = $json['extensions'] ?? null;
+      }
+    }
+    if (!is_array($extensions) && is_array($request)) {
+      $extensions = $request['extensions'] ?? null;
     }
 
-    $rest_route = $GLOBALS['wp']->query_vars['rest_route'] ?? '';
-    if (!preg_match('#/wc/store(?:/v\d+)?/checkout$#', $rest_route)) {
-      return $result;
-    }
-
-    if (!$this->wc_cart_requires_verification()) {
-      return $result;
-    }
-
-    $raw = WP_REST_Server::get_raw_data();
-    $body = json_decode($raw, true);
-    $session_id = $this->approved_checkout_session($body['extensions']['didit-verify']['sessionId'] ?? '');
+    $submitted = is_array($extensions) ? ($extensions['didit-verify']['sessionId'] ?? '') : '';
+    $session_id = $this->approved_checkout_session($submitted);
 
     if ('' === $session_id) {
-      return new WP_Error(
-        'didit_verification_required',
-        __('Please complete identity verification before placing your order.', 'didit-verify'),
-        ['status' => 403]
-      );
+      $this->wc_block_throw_verification_required();
     }
 
     $this->block_session_id = sanitize_text_field($session_id);
-
-    return $result;
   }
 
   public function wc_block_save_order_meta($order)
   {
-    if (empty($this->block_session_id)) {
+    $session_id = $this->block_session_id;
+    $this->block_session_id = '';
+    if ('' === $session_id) {
+      if ($this->wc_block_requires_verification($order)) {
+        $this->wc_block_throw_verification_required();
+      }
       return;
     }
-    $this->attach_checkout_session($order, $this->block_session_id);
+    $this->attach_checkout_session($order, $session_id);
   }
 }
 
