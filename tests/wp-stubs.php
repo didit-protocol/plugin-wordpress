@@ -30,8 +30,18 @@ $GLOBALS['didit_test_enqueued_scripts'] = [];
 $GLOBALS['didit_test_localized_scripts'] = [];
 $GLOBALS['didit_test_inline_styles'] = [];
 
-function add_action() {}
-function add_filter() {}
+$GLOBALS['didit_test_registered_actions'] = [];
+$GLOBALS['didit_test_registered_filters'] = [];
+function add_action($hook = '', $callback = null, $priority = 10, $accepted_args = 1) {
+  if ('' !== $hook && null !== $callback) {
+    $GLOBALS['didit_test_registered_actions'][$hook][] = [$callback, $priority, $accepted_args];
+  }
+}
+function add_filter($hook = '', $callback = null, $priority = 10, $accepted_args = 1) {
+  if ('' !== $hook && null !== $callback) {
+    $GLOBALS['didit_test_registered_filters'][$hook][] = [$callback, $priority, $accepted_args];
+  }
+}
 function add_shortcode() {}
 function plugin_dir_url() { return 'https://example.test/wp-content/plugins/didit-verify/'; }
 function plugin_basename($file) { return basename($file); }

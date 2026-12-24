@@ -355,11 +355,14 @@ $GLOBALS['didit_test_post_response'] = function () use ($block_session) {
 $GLOBALS['didit_test_transients'] = [];
 $plugin->rest_create_session(new Didit_Test_Request(json_encode(['placement' => 'checkout'])));
 $plugin->confirm_session($block_session);
-$_SERVER['REQUEST_METHOD'] = 'POST';
-$GLOBALS['wp'] = (object) ['query_vars' => ['rest_route' => '/wc/store/v1/checkout']];
-$GLOBALS['didit_test_raw_body'] = json_encode(['extensions' => []]);
-check(null === $plugin->wc_block_validate_checkout(null), 'after a second redirect the block checkout still finds this browser\'s approved checkout session');
 $block_order = new Didit_Test_Order(94);
+$block_ok = true;
+try {
+  $plugin->wc_block_validate_checkout($block_order, new Didit_Test_Request(json_encode(['extensions' => []])));
+} catch (\Throwable $e) {
+  $block_ok = false;
+}
+check($block_ok, 'after a second redirect the block checkout still finds this browser\'s approved checkout session');
 $plugin->wc_block_save_order_meta($block_order);
 check($block_session === $block_order->get_meta('_didit_session_id'), 'the block checkout order carries the checkout approval');
 

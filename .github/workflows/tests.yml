@@ -21,6 +21,7 @@ jobs:
       - run: php tests/test-webhook-signature.php
       - run: php tests/test-verification-authorization.php
       - run: php tests/test-checkout-retry.php
+      - run: php tests/test-block-checkout-gate.php
       - run: php tests/test-guest-ownership.php
       - run: php tests/test-redirect-fallback.php
       - run: php tests/test-iframe-permissions.php

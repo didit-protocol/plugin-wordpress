@@ -53,8 +53,13 @@ function start_checkout($cookie) {
 function checkout_allowed($route, $id) {
   $plugin = Didit_Verify::init();
   if ('block' === $route) {
-    $GLOBALS['didit_test_raw_body'] = json_encode(['extensions' => ['didit-verify' => ['sessionId' => $id]]]);
-    return null === $plugin->wc_block_validate_checkout(null);
+    $request = new Didit_Test_Request(json_encode(['extensions' => ['didit-verify' => ['sessionId' => $id]]]));
+    try {
+      $plugin->wc_block_validate_checkout(new Didit_Test_Order(999), $request);
+      return true;
+    } catch (\Throwable $e) {
+      return false;
+    }
   }
   $_POST = ['didit_session_id' => $id];
   $GLOBALS['didit_test_notices'] = [];
