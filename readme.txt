@@ -4,7 +4,7 @@ Tags: kyc, identity verification, age verification, woocommerce, aml
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.4.2
+Stable tag: 0.4.3
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -144,6 +144,9 @@ When the camera cannot start inside a frame, for example the liveness step on so
 6. Sign in with Didit on the WordPress login page.
 
 == Changelog ==
+
+= 0.4.3 =
+* Fixed: "Require at checkout" now also applies on WooCommerce's pay-for-order page while the checkout is not complete (WooCommerce 11.3.0 and older).
 
 = 0.4.2 =
 * Fixed: WooCommerce Block Checkout verification is now enforced inside WooCommerce's Store API checkout handler instead of matching raw request paths, covering all route forms, method overrides, and Store API batch requests.

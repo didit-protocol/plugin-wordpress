@@ -3,7 +3,7 @@
  * Plugin Name: Didit
  * Plugin URI:  https://github.com/didit-protocol/plugin-wordpress
  * Description: Identity verification for WordPress & WooCommerce using the Didit SDK.
- * Version:     0.4.2
+ * Version:     0.4.3
  * Author:      Didit
  * Author URI:  https://didit.me
  * License:     GPL-2.0-or-later
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
   exit;
 }
 
-define('DIDIT_VERIFY_VERSION', '0.4.2');
+define('DIDIT_VERIFY_VERSION', '0.4.3');
 define('DIDIT_VERIFY_URL', plugin_dir_url(__FILE__));
 define('DIDIT_API_URL', 'https://verification.didit.me/v3/session/');
 
@@ -2863,6 +2863,7 @@ final class Didit_Verify
       add_filter('render_block_woocommerce/checkout-actions-block', [$this, 'wc_block_checkout_field']);
       add_action('woocommerce_store_api_checkout_update_order_from_request', [$this, 'wc_block_validate_checkout'], 10, 2);
       add_action('woocommerce_store_api_checkout_order_processed', [$this, 'wc_block_save_order_meta']);
+      add_action('woocommerce_before_pay_action', [$this, 'wc_validate_draft_payment']);
     }
 
     if ('after_purchase' === $this->wc_mode()) {
@@ -3712,6 +3713,17 @@ final class Didit_Verify
     }
 
     $this->block_session_id = sanitize_text_field($session_id);
+  }
+
+  /**
+   * A checkout draft has not completed the checkout, so the pay-for-order page does not take it either.
+   * WooCommerce refuses drafts there itself from 11.3.1. An error notice stops the payment.
+   */
+  public function wc_validate_draft_payment($order)
+  {
+    if ($order->has_status('checkout-draft') && $this->wc_block_requires_verification($order)) {
+      wc_add_notice(__('Please complete identity verification before placing your order.', 'didit-verify'), 'error');
+    }
   }
 
   public function wc_block_save_order_meta($order)
