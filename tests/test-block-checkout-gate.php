@@ -260,5 +260,28 @@ namespace {
   $res_paid = dispatch_store_api_checkout(['order' => $already_verified]);
   check(200 === $res_paid['status'], 'already-verified order passes Store API checkout retry');
 
+  // Order-pay page: a draft order needs verification; every other order stays payable.
+  $order_pay_refused = function (string $status, int $product_id, array $meta = []) use (&$oid): bool {
+    $order = new Didit_Scoped_Order(++$oid);
+    $order->status = $status;
+    $order->items = [new Didit_Test_Order_Item($product_id)];
+    $order->meta = $meta;
+    $GLOBALS['didit_test_notices'] = [];
+    foreach ($GLOBALS['didit_test_registered_actions']['woocommerce_before_pay_action'] ?? [] as $entry) {
+      call_user_func($entry[0], $order);
+    }
+    return in_array('error', array_column($GLOBALS['didit_test_notices'], 0), true);
+  };
+  $verified_meta = [
+    '_didit_session_id' => $sid1,
+    '_didit_confirmed_session_id' => $sid1,
+    '_didit_status' => 'Approved',
+  ];
+  check($order_pay_refused('checkout-draft', 777), 'order-pay refuses a draft order that still needs verification');
+  check(!$order_pay_refused('checkout-draft', 777, $verified_meta), 'order-pay accepts a draft order that is already verified');
+  check(!$order_pay_refused('checkout-draft', 111), 'order-pay accepts a draft order with only non-required products');
+  check(!$order_pay_refused('pending', 777), 'order-pay accepts an order created by the shop');
+  check(!$order_pay_refused('failed', 777), 'order-pay accepts a retry after a failed payment');
+
   echo $GLOBALS['didit_test_passed'] . " passed\n";
 }
