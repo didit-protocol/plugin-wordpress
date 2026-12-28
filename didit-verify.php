@@ -2863,6 +2863,7 @@ final class Didit_Verify
       add_filter('render_block_woocommerce/checkout-actions-block', [$this, 'wc_block_checkout_field']);
       add_action('woocommerce_store_api_checkout_update_order_from_request', [$this, 'wc_block_validate_checkout'], 10, 2);
       add_action('woocommerce_store_api_checkout_order_processed', [$this, 'wc_block_save_order_meta']);
+      add_action('woocommerce_before_pay_action', [$this, 'wc_validate_order_pay']);
     }
 
     if ('after_purchase' === $this->wc_mode()) {
@@ -3712,6 +3713,21 @@ final class Didit_Verify
     }
 
     $this->block_session_id = sanitize_text_field($session_id);
+  }
+
+  /**
+   * The order-pay page runs none of the checkout hooks, so a draft order is checked here.
+   * An error notice stops the payment. Orders in any other status are left alone: they
+   * passed checkout or were created by the shop.
+   */
+  public function wc_validate_order_pay($order)
+  {
+    if ($order->has_status('checkout-draft') && $this->wc_block_requires_verification($order)) {
+      wc_add_notice(
+        __('Please complete identity verification before placing your order.', 'didit-verify'),
+        'error'
+      );
+    }
   }
 
   public function wc_block_save_order_meta($order)
