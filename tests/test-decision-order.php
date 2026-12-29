@@ -131,7 +131,7 @@ foreach (['answers' => true, 'fails' => false] as $how => $answers) {
 
 // Didit cannot be read: the signed delivery alone withdraws an approval.
 $id = new_session();
-didit_answers(decision($id, 'Approved'));
+didit_answers(decision($id, 'Approved', time() - 121));
 browser_check($id);
 didit_answers(new WP_Error('offline'));
 expect(is_503(delivery($id, 'Declined', time() - 120)) && 'Declined' === status_of($id) && !verified(),
@@ -237,9 +237,10 @@ expect('Declined' === status_of($id) && !verified(), 'a session stored by an ear
 
 // A workflow lookup that could not record its answer is asked again, not an hour later.
 $id = new_session(['status' => 'Approved', 'workflow_id' => '']);
-$touch = function () use ($id, &$touch) {
+$changes = 0;
+$touch = function () use ($id, &$changes) {
   $stored = didit_test_internal('stored_session', $id);
-  didit_test_internal('store_session', $id, array_merge($stored, ['revision' => uniqid('', true)]));
+  didit_test_internal('store_session', $id, array_merge($stored, ['revision' => (string) ++$changes]));
   return decision($id, 'Approved');
 };
 $GLOBALS['didit_test_api_response'] = $touch;
@@ -352,7 +353,7 @@ $_POST = ['didit_registration_session_id' => $id];
 lands_elsewhere($id, 'Declined');
 Didit_Verify_Placements::bind_registration_session(77);
 unset($GLOBALS['wpdb']);
-expect(!$plugin->is_user_verified(77) && 0 === (int) didit_test_internal('stored_session', $id)['user_id'], 'registration: an approval that ended after validation is not given to the account');
+expect(!$plugin->is_user_verified(77) && empty(didit_test_internal('stored_session', $id)['revision']), 'registration: an approval that ended after validation is neither given to the account nor restored');
 $id = new_session(['user_id' => 0, 'placement' => 'registration', 'status' => 'Approved', 'session_kind' => 'user']);
 $_POST = ['didit_registration_session_id' => $id];
 Didit_Verify_Placements::bind_registration_session(78);
