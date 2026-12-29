@@ -190,7 +190,6 @@ function wp_remote_post($url, $args = []) {
 }
 function wp_remote_retrieve_response_code($response) { return $response['response']['code']; }
 function wp_remote_retrieve_body($response) { return $response['body']; }
-function wp_remote_retrieve_header($response, $name) { return $response['headers'][$name] ?? ''; }
 function wp_json_encode($data) { return json_encode($data); }
 function wp_unslash($value) { return is_string($value) ? stripslashes($value) : $value; }
 

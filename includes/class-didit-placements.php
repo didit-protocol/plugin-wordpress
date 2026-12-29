@@ -184,7 +184,13 @@ final class Didit_Verify_Placements
       || !self::registration_session_is_approved($session_id, false)) {
       return;
     }
-    self::$plugin->attach_registration_session($session_id, (int) $user_id);
+    $plugin = self::$plugin;
+    $record = $plugin->stored_session($session_id);
+    $record['user_id'] = (int) $user_id;
+    $record['consumed_user_id'] = (int) $user_id;
+    $plugin->store_session($session_id, $record);
+    update_user_meta($user_id, '_didit_pending_session_id', $session_id);
+    $plugin->apply_confirmed_status($session_id, $record, 'Approved', (int) ($record['event_timestamp'] ?? 0), $record['report'] ?? null);
   }
 
   /* ── Age-restricted products and categories ── */

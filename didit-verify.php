@@ -32,9 +32,6 @@ require_once __DIR__ . '/includes/class-didit-sign-in.php';
 
 final class Didit_Verify
 {
-  /** Seconds a decision request may take, plus the difference between Didit's servers. */
-  const ANSWER_MARGIN = 20;
-
 
   private $block_session_id = '';
   private $sdk_styles_enqueued = false;
@@ -1032,21 +1029,16 @@ final class Didit_Verify
     if ('Approved' !== $this->normalize_status($record['status'] ?? '') || (int) ($record['workflow_lookup_at'] ?? 0) > time() - HOUR_IN_SECONDS) {
       return '';
     }
+    $decision = $this->fetch_decision($session_id);
+    $record['workflow_lookup_at'] = time();
+    if (is_wp_error($decision)) {
+      $this->store_session($session_id, $record);
+      return '';
+    }
     // Record what Didit decides now, status and subject kind included, before the
     // migrated session is judged: an approval Didit has since declined grants nothing.
-    $record['workflow_lookup_at'] = time();
-    $read = $this->read_and_record($session_id, $record);
-    if (is_wp_error($read) && 'didit_confirmation_busy' !== $read->get_error_code()) {
-      // Only the lookup time is written, on the record as stored now: a status that
-      // arrived during the read stays.
-      Didit_Verify_Lock::with($this->session_lock($session_id), function () use ($session_id, $record) {
-        $stored = $this->fresh_session($session_id);
-        if (is_array($stored)) {
-          $stored['workflow_lookup_at'] = $record['workflow_lookup_at'];
-          $this->store_session($session_id, $stored);
-        }
-      });
-    }
+    $record = $this->with_decision_facts($record, $decision);
+    $this->apply_confirmed_status($session_id, $record, $decision['status'], time(), Didit_Verify_Report::summarize($decision));
     return $this->record_workflow($this->stored_session($session_id));
   }
 
@@ -1265,7 +1257,6 @@ final class Didit_Verify
       'order_id' => $order ? $order->get_id() : 0,
       'status' => 'Not Started',
       'event_timestamp' => 0,
-      'revision' => $this->new_revision(),
       'consumed_order_id' => 0,
       'url' => esc_url_raw($url),
       'placement' => $placement,
@@ -1353,12 +1344,6 @@ final class Didit_Verify
   private function fresh_session($session_id)
   {
     return $this->valid_session_id($session_id) ? Didit_Verify_Lock::read_fresh_option($this->session_key($session_id)) : false;
-  }
-
-  /** Marks one stored state of a session. Never reused, unlike a count that can start again. */
-  private function new_revision(): string
-  {
-    return bin2hex(random_bytes(8));
   }
 
   /** The per-session lock that serializes confirmations, webhooks and erasure. */
@@ -1505,8 +1490,13 @@ final class Didit_Verify
       }
       // The stored status only moves when a webhook arrives, so ask Didit before reopening:
       // an abandoned or expired session would otherwise be handed back on every retry.
-      $decision = $this->read_and_record($session_id, $record, 0, true);
-      if (is_wp_error($decision) || !$this->status_is_open($decision['status'])) {
+      $decision = $this->fetch_decision($session_id);
+      if (is_wp_error($decision)) {
+        continue;
+      }
+      $status = $decision['status'];
+      if (!$this->status_is_open($status)) {
+        $this->apply_confirmed_status($session_id, $this->with_decision_facts($record, $decision), $status, time(), Didit_Verify_Report::summarize($decision));
         continue;
       }
       return ['url' => $url, 'sessionId' => $session_id];
@@ -1567,9 +1557,13 @@ final class Didit_Verify
     if (!$this->session_belongs_to_request($record, $order)) {
       return new WP_Error('didit_session_mismatch', __('Start a new verification from this page.', 'didit-verify'), ['status' => 403]);
     }
-    $decision = $this->read_and_record($session_id, $record);
+    $decision = $this->fetch_decision($session_id);
     if (is_wp_error($decision)) {
       return $decision;
+    }
+    $record = $this->with_decision_facts($record, $decision);
+    if (!$this->apply_confirmed_status($session_id, $record, $decision['status'], time(), Didit_Verify_Report::summarize($decision))) {
+      return new WP_Error('didit_confirmation_busy', __('Unable to confirm verification. Please try again.', 'didit-verify'), ['status' => 503]);
     }
     // What the session grants for its own placement, never the raw status: a company
     // approval of a registration workflow creates no account.
@@ -1609,39 +1603,7 @@ final class Didit_Verify
       return new WP_Error('didit_invalid_decision', __('Unable to confirm verification. Please try again.', 'didit-verify'), ['status' => 502]);
     }
     $data['status'] = $status;
-    // When Didit answered, by its own clock: comparable with the time of a delivery.
-    $data['answered_at'] = (int) strtotime((string) wp_remote_retrieve_header($response, 'date'));
     return $data;
-  }
-
-  /**
-   * Read the decision Didit holds now and record it.
-   *
-   * Didit's clock, this server's clock and the order in which two requests finish cannot
-   * say which of two answers is newer. The record's revision can: when it did not change
-   * between asking Didit and recording the answer, the answer is newer than all that is
-   * stored. When it did change, Didit is asked again.
-   *
-   * @param int  $event_timestamp Time of the signed delivery that caused the read, if any.
-   * @param bool $keep_open       Return a still open decision without recording it.
-   * @return array|WP_Error The decision; didit_confirmation_busy when it was not recorded.
-   */
-  private function read_and_record($session_id, array $record, int $event_timestamp = 0, bool $keep_open = false)
-  {
-    for ($attempt = 0; $attempt < 3; $attempt++) {
-      $before = $this->fresh_session($session_id);
-      $revision = is_array($before) ? (string) ($before['revision'] ?? '') : '';
-      $asked_at = time();
-      $decision = $this->fetch_decision($session_id);
-      if (is_wp_error($decision) || ($keep_open && $this->status_is_open($decision['status']))) {
-        return $decision;
-      }
-      $report = array_merge(Didit_Verify_Report::summarize($decision), ['updated_at' => $asked_at]);
-      if ($this->apply_confirmed_status($session_id, $this->with_decision_facts($record, $decision), $decision['status'], $event_timestamp, $report, $revision, $decision['answered_at'])) {
-        return $decision;
-      }
-    }
-    return new WP_Error('didit_confirmation_busy', __('Unable to confirm verification. Please try again.', 'didit-verify'), ['status' => 503]);
   }
 
   /**
@@ -1651,34 +1613,25 @@ final class Didit_Verify
    * under a per-session lock against the record as stored now, not as each request read
    * it before calling Didit: only the request that changes the status fires the hooks.
    *
-   * @param int        $timestamp Didit's event time, 0 when no delivery caused this. Orders
-   *                              deliveries among themselves, never against a read.
-   * @param array|null $report    Didit_Verify_Report summary of the decision, when fetched.
-   * @param string|null $revision  The record's revision before the decision was read; null for
-   *                               a status that was not read from Didit.
-   * @param int         $answered_at When Didit answered that read, by its own clock; 0 when unknown.
-   * @return bool false when the caller must try again: the session stayed locked or changed
-   *              since $revision, or its order stayed locked and does not have the status yet.
+   * @param array|null $report Didit_Verify_Report summary of the decision, when fetched.
+   * @return bool false when the session stayed locked and nothing was recorded.
    */
-  public function apply_confirmed_status($session_id, array $record, string $status, int $timestamp, $report = null, $revision = null, int $answered_at = 0): bool
+  public function apply_confirmed_status($session_id, array $record, string $status, int $timestamp, $report = null): bool
   {
-    return (bool) Didit_Verify_Lock::with($this->session_lock($session_id), function () use ($session_id, $record, $status, $timestamp, $report, $revision, $answered_at) {
-      return $this->apply_status_locked((string) $session_id, $record, $status, $timestamp, $report, $revision, $answered_at);
+    return (bool) Didit_Verify_Lock::with($this->session_lock($session_id), function () use ($session_id, $record, $status, $timestamp, $report) {
+      $this->apply_status_locked((string) $session_id, $record, $status, $timestamp, $report);
+      return true;
     }, false);
   }
 
-  private function apply_status_locked(string $session_id, array $record, string $status, int $timestamp, $report, $revision, int $answered_at): bool
+  private function apply_status_locked(string $session_id, array $record, string $status, int $timestamp, $report)
   {
     // Read from the database, not from the copy this request may have cached before the
     // lock: otherwise two requests both see the old status and both fire completion.
     $stored = $this->fresh_session($session_id);
     if (!is_array($stored)) {
       // Erased while the decision was being read: nothing is written back.
-      return true;
-    }
-    $current = (string) ($stored['revision'] ?? '');
-    if (null !== $revision && $revision !== $current) {
-      return false;
+      return;
     }
     // Facts the caller just read from the decision join the stored record.
     foreach (['workflow_id', 'session_kind', 'workflow_lookup_at'] as $fact) {
@@ -1687,26 +1640,15 @@ final class Didit_Verify
       }
     }
     $record = $stored;
-    // Records without a revision are from an earlier version, which stored the time of
-    // this server's clock here: it says nothing about a delivery.
-    $previous = '' === $current ? 0 : (int) ($record['event_timestamp'] ?? 0);
-    // A delivery sent well before Didit's last answer was already part of that answer. The
-    // margin covers the time an answer takes, in which a later status can be sent.
-    $covered = (int) ($record['answered_at'] ?? 0) - self::ANSWER_MARGIN;
-    if (null === $revision && ($timestamp < $previous || $timestamp < $covered)) {
-      return true;
+    $previous = (int) ($record['event_timestamp'] ?? 0);
+    if ($timestamp < $previous) {
+      return;
     }
     // Completion hooks fire when the decision moves into a final status, not when a
     // replayed delivery or a later data.updated refresh repeats the same decision.
     $transition = $status !== (string) ($record['status'] ?? '');
     $record['status'] = $status;
-    $record['event_timestamp'] = max($previous, $timestamp);
-    $record['revision'] = $this->new_revision();
-    if ($answered_at) {
-      $record['answered_at'] = $answered_at;
-    } elseif (null !== $revision) {
-      unset($record['answered_at']);
-    }
+    $record['event_timestamp'] = $timestamp;
     if (is_array($report)) {
       $record['report'] = $report;
     }
@@ -1754,12 +1696,11 @@ final class Didit_Verify
     if (!empty($record['owner']) && is_string($record['owner'])) {
       $this->update_visitor_approval($record['owner'], $this->record_workflow($record), $session_id, $grant_status);
     }
-    $order_written = true;
     if (!empty($record['order_id']) && function_exists('wc_get_order')) {
       // Under the order's lock and against the order as stored now: an order whose Didit
       // data was erased no longer names this session and gets nothing back.
       $order_id = (int) $record['order_id'];
-      $order_written = Didit_Verify_Lock::with(Didit_Verify_Actions::order_lock($order_id), function () use ($order_id, $session_id, $report, $grant_status) {
+      Didit_Verify_Lock::with(Didit_Verify_Actions::order_lock($order_id), function () use ($order_id, $session_id, $report, $grant_status) {
         $order = Didit_Verify_Actions::fresh_order($order_id);
         if ($order && (string) $order->get_meta('_didit_session_id') === $session_id) {
           if (is_array($report)) {
@@ -1768,13 +1709,11 @@ final class Didit_Verify
           }
           $this->wc_apply_verification_to_order($order, $grant_status, 'verified-server');
         }
-        return true;
-      }, false, 200);
+      }, null, 200);
     }
     if ($transition && in_array($grant_status, ['Approved', 'Declined'], true)) {
       do_action('didit_verification_completed', $user_id, $session_id, $grant_status);
     }
-    return $order_written;
   }
 
   /** The user's latest session of each workflow, so each gate reads the status of its own workflow. */
@@ -1971,52 +1910,22 @@ final class Didit_Verify
     return 'Approved' === $this->confirm_session($session_id) && $this->record_kind_matches($this->stored_session($session_id), 'checkout');
   }
 
-  /**
-   * Use a session for one order. The session is read, judged and written under its lock,
-   * together with the order: a later status arrives either before, and is judged here, or
-   * after, and finds the order to update. Locks are always taken session first, then order.
-   *
-   * @return bool Whether the order now carries the approval.
-   */
-  private function attach_checkout_session($order, $session_id): bool
+  private function attach_checkout_session($order, $session_id)
   {
-    return (bool) Didit_Verify_Lock::with($this->session_lock($session_id), function () use ($order, $session_id) {
-      $record = $this->fresh_session($session_id);
-      if (!$this->session_belongs_to_request($record) || !empty($record['consumed_order_id'])
-        || 'Approved' !== $this->normalize_status($record['status'] ?? '')) {
-        return false;
-      }
-      $record['consumed_order_id'] = $order->get_id();
-      $record['order_id'] = $order->get_id();
-      $this->store_session($session_id, $record);
-      $order->update_meta_data('_didit_session_id', $session_id);
-      $order->update_meta_data('_didit_status', 'Approved');
-      $order->update_meta_data('_didit_confirmed_session_id', $session_id);
-      if (!empty($record['report']) && is_array($record['report'])) {
-        $order->update_meta_data(Didit_Verify_Report::META, $record['report']);
-      }
-      $order->save();
-      return true;
-    }, false, 200);
-  }
-
-  /** Give a new account the approval of its registration session, judged and written like above. */
-  public function attach_registration_session(string $session_id, int $user_id): bool
-  {
-    return (bool) Didit_Verify_Lock::with($this->session_lock($session_id), function () use ($session_id, $user_id) {
-      $record = $this->fresh_session($session_id);
-      if (!$this->session_belongs_to_request($record) || 0 !== (int) ($record['user_id'] ?? 0) || !empty($record['consumed_user_id'])
-        || 'Approved' !== $this->grant_status($record, $this->normalize_status($record['status'] ?? ''), 'registration')) {
-        return false;
-      }
-      $record['user_id'] = $user_id;
-      $record['consumed_user_id'] = $user_id;
-      $this->store_session($session_id, $record);
-      update_user_meta($user_id, '_didit_pending_session_id', $session_id);
-      // The same decision, now with an account: not a new read and not a new delivery.
-      return $this->apply_status_locked($session_id, $record, 'Approved', 0, $record['report'] ?? null,
-        (string) ($record['revision'] ?? ''), (int) ($record['answered_at'] ?? 0));
-    }, false, 200);
+    $record = $this->stored_session($session_id);
+    if (!$this->session_belongs_to_request($record) || 'Approved' !== $record['status'] || !empty($record['consumed_order_id'])) {
+      return;
+    }
+    $record['consumed_order_id'] = $order->get_id();
+    $record['order_id'] = $order->get_id();
+    $this->store_session($session_id, $record);
+    $order->update_meta_data('_didit_session_id', $session_id);
+    $order->update_meta_data('_didit_status', 'Approved');
+    $order->update_meta_data('_didit_confirmed_session_id', $session_id);
+    if (!empty($record['report']) && is_array($record['report'])) {
+      $order->update_meta_data(Didit_Verify_Report::META, $record['report']);
+    }
+    $order->save();
   }
 
   /**
@@ -2211,14 +2120,16 @@ final class Didit_Verify
     // ongoing-monitoring update arrives as data.updated, and only its envelope is signed
     // under every signature variant.
     // The fetched decision is newer than any delivery, so its status and report are
-    // recorded together, whatever the delivery's own time and status say.
+    // recorded together: an approval delivered after a reviewer declined stays declined.
     // Without an API key no decision can be read: revocations still apply from the
     // envelope, nothing is granted, and the 503 makes Didit retry once a key is set.
-    $decision = $this->read_and_record($session_id, $record, $timestamp);
-    if (is_wp_error($decision)) {
-      if ('didit_confirmation_busy' === $decision->get_error_code()) {
-        return new WP_Error('didit_decision_busy', __('Unable to read the decision. Retry later.', 'didit-verify'), ['status' => 503]);
-      }
+    $report = null;
+    $decision = $this->fetch_decision($session_id);
+    if (!is_wp_error($decision)) {
+      $report = Didit_Verify_Report::summarize($decision);
+      $status = $decision['status'];
+      $record = $this->with_decision_facts($record, $decision);
+    } else {
       // Revoking access is always safe to apply from the signed envelope; granting it
       // waits for the decision. Either way Didit retries the delivery, which fetches the
       // report again, so neither a stale nor a missing report is left behind.
@@ -2226,6 +2137,9 @@ final class Didit_Verify
         $this->apply_confirmed_status($session_id, $record, $status, $timestamp);
       }
       return new WP_Error('didit_decision_unavailable', __('Unable to read the decision. Retry later.', 'didit-verify'), ['status' => 503]);
+    }
+    if ($status && !$this->apply_confirmed_status($session_id, $record, $status, $timestamp, $report)) {
+      return new WP_Error('didit_decision_busy', __('Unable to read the decision. Retry later.', 'didit-verify'), ['status' => 503]);
     }
 
     return rest_ensure_response(['received' => true]);
@@ -3068,19 +2982,13 @@ final class Didit_Verify
 
   public function wc_save_order_meta($order_id)
   {
-    $validated = $this->checkout_session;
+    $session_id = $this->checkout_session;
     $this->checkout_session = '';
     // phpcs:ignore WordPress.Security.NonceVerification.Missing
-    $session_id = $validated ?: $this->checkout_session_for_request(sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? '')));
+    $session_id = $session_id ?: $this->checkout_session_for_request(sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? '')));
     $order = wc_get_order($order_id);
-    if ($order && $session_id && !$this->attach_checkout_session($order, $session_id) && $validated
-      && 'Approved' !== $this->confirmed_order_status($order)) {
-      // The approval ended after the checkout was validated. As a draft the order cannot be
-      // paid from another page without the check, and WooCommerce removes it later.
-      $order->set_status('checkout-draft');
-      $order->save();
-      // WooCommerce shows the message at checkout and takes no payment.
-      throw new \Exception(__('Please complete identity verification before placing your order.', 'didit-verify')); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- WooCommerce escapes notices.
+    if ($order && $session_id) {
+      $this->attach_checkout_session($order, $session_id);
     }
   }
 
@@ -3875,9 +3783,7 @@ final class Didit_Verify
       }
       return;
     }
-    if (!$this->attach_checkout_session($order, $session_id) && 'Approved' !== $this->confirmed_order_status($order)) {
-      $this->wc_block_throw_verification_required();
-    }
+    $this->attach_checkout_session($order, $session_id);
   }
 }
 

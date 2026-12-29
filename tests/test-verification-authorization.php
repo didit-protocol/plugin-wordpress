@@ -59,7 +59,6 @@ internal('store_session', $id, $record);
 check(!internal('checkout_session_is_approved', $id), 'used checkout session cannot create another order');
 check(claim(['bad']) instanceof WP_Error, 'malformed array input fails safely');
 $record['event_timestamp'] = time();
-$record['revision'] = 'recorded-by-this-version';
 internal('store_session', $id, $record);
 internal('apply_confirmed_status', $id, $record, 'Approved', time() - 60);
 check('Not Started' === internal('stored_session', $id)['status'], 'older signed delivery cannot overwrite newer state');
@@ -100,9 +99,7 @@ signed_status($id, 'Declined', time() + 1);
 check(Didit_Verify::init()->is_user_verified(42), 'a superseded session cannot revoke the new approval');
 check($pending_id === get_user_meta(42, '_didit_confirmed_session_id', true), 'a superseded session cannot replace the active session');
 signed_status($pending_id, 'Declined', time() - 1);
-check(!Didit_Verify::init()->is_user_verified(42), 'the decision read now is recorded, whatever the time of the delivery');
-signed_status($pending_id, 'Approved', time());
-check(Didit_Verify::init()->is_user_verified(42), 'a later approval of the same session is recorded again');
+check(Didit_Verify::init()->is_user_verified(42), 'an older revocation cannot overwrite a newer approval');
 // Version 0.3.3 could already have recorded a revocation without updating user meta.
 $revoked_record = internal('stored_session', $pending_id);
 $revoked_record['status'] = 'Declined';
