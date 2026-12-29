@@ -3749,7 +3749,7 @@ final class Didit_Verify
     }
   }
 
-  /** While WooCommerce renders the order-pay page, a draft order that skipped checkout is not payable. */
+  /** While WooCommerce renders the order-pay page, a draft order is payable once it is verified. */
   public function wc_guard_order_pay_page()
   {
     add_filter('woocommerce_order_needs_payment', [$this, 'wc_draft_needs_payment'], 10, 2);
@@ -3757,8 +3757,7 @@ final class Didit_Verify
 
   /**
    * WooCommerce then shows its own "cannot be paid for" message instead of the payment
-   * form or the gateway's receipt page, which can take a payment without
-   * woocommerce_before_pay_action.
+   * form or the gateway's receipt page.
    */
   public function wc_draft_needs_payment($needs_payment, $order)
   {

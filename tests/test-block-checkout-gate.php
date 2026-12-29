@@ -310,8 +310,8 @@ namespace {
   $approved[$verify_browser('f')] = false;
   check($order_pay_refused('checkout-draft', 777), 'order-pay refuses when Didit no longer approves the verification of this browser');
 
-  // The page itself: neither the payment form nor a gateway's receipt page is shown for
-  // a draft order that skipped checkout.
+  // The page itself shows the payment form and the gateway's receipt page once a draft
+  // order is verified.
   $page_payable = function (Didit_Scoped_Order $order, bool $form): bool {
     $_GET = $form ? ['pay_for_order' => 'true'] : [];
     $GLOBALS['didit_test_registered_filters']['woocommerce_order_needs_payment'] = [];

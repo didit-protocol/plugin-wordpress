@@ -116,7 +116,7 @@ final class Didit_Verify_Actions
     }
   }
 
-  /** A draft order paid on the order-pay page never ran the checkout hooks above. */
+  /** Screen a draft order paid on the order-pay page like one placed at checkout. */
   public static function maybe_schedule_draft_aml($order)
   {
     if ($order->has_status('checkout-draft') && 0 === wc_notice_count('error')) {
