@@ -261,16 +261,25 @@ namespace {
   check(200 === $res_paid['status'], 'already-verified order passes Store API checkout retry');
 
   // Order-pay page: a draft order needs verification; every other order stays payable.
-  $order_pay_refused = function (string $status, int $product_id, array $meta = []) use (&$oid): bool {
+  // Runs the registered hook, so every case below also fails when nothing is hooked.
+  $order_pay = function (Didit_Scoped_Order $order): bool {
+    $GLOBALS['didit_test_notices'] = [];
+    $hooked = $GLOBALS['didit_test_registered_actions']['woocommerce_before_pay_action'] ?? [];
+    check([] !== $hooked, 'the order-pay action is checked');
+    foreach ($hooked as $entry) {
+      call_user_func($entry[0], $order);
+    }
+    return 0 === wc_notice_count('error');
+  };
+  $pay_order = function (string $status, int $product_id, array $meta = []) use (&$oid): Didit_Scoped_Order {
     $order = new Didit_Scoped_Order(++$oid);
     $order->status = $status;
     $order->items = [new Didit_Test_Order_Item($product_id)];
     $order->meta = $meta;
-    $GLOBALS['didit_test_notices'] = [];
-    foreach ($GLOBALS['didit_test_registered_actions']['woocommerce_before_pay_action'] ?? [] as $entry) {
-      call_user_func($entry[0], $order);
-    }
-    return in_array('error', array_column($GLOBALS['didit_test_notices'], 0), true);
+    return $order;
+  };
+  $order_pay_refused = function (string $status, int $product_id, array $meta = []) use ($order_pay, $pay_order): bool {
+    return !$order_pay($pay_order($status, $product_id, $meta));
   };
   $verified_meta = [
     '_didit_session_id' => $sid1,
@@ -282,6 +291,85 @@ namespace {
   check(!$order_pay_refused('checkout-draft', 111), 'order-pay accepts a draft order with only non-required products');
   check(!$order_pay_refused('pending', 777), 'order-pay accepts an order created by the shop');
   check(!$order_pay_refused('failed', 777), 'order-pay accepts a retry after a failed payment');
+
+  // A shopper who verified in this browser pays a draft order without a second check.
+  $verify_browser = function (string $seed) use ($plugin, &$approved): string {
+    $_COOKIE['didit_verification_owner'] = str_repeat($seed, 64);
+    $GLOBALS['didit_test_transients'] = [];
+    $created = $plugin->rest_create_session(new Didit_Test_Request('{"placement":"checkout"}'));
+    $approved[$created['sessionId']] = true;
+    $plugin->confirm_session($created['sessionId']);
+    return $created['sessionId'];
+  };
+  $sid3 = $verify_browser('e');
+  $draft = $pay_order('checkout-draft', 777);
+  check($order_pay($draft) && $sid3 === $draft->get_meta('_didit_confirmed_session_id') && 'Approved' === $draft->get_meta('_didit_status'),
+    'order-pay accepts a draft order of a shopper who verified in this browser and records the verification on it');
+  check($order_pay($draft), 'and accepts it again when the payment is retried');
+  check($order_pay_refused('checkout-draft', 777), 'the same verification does not pay a second draft order');
+  $approved[$verify_browser('f')] = false;
+  check($order_pay_refused('checkout-draft', 777), 'order-pay refuses when Didit no longer approves the verification of this browser');
+
+  // The page itself shows the payment form and the gateway's receipt page once a draft
+  // order is verified.
+  $page_payable = function (Didit_Scoped_Order $order, bool $form): bool {
+    $_GET = $form ? ['pay_for_order' => 'true'] : [];
+    $GLOBALS['didit_test_registered_filters']['woocommerce_order_needs_payment'] = [];
+    foreach ($GLOBALS['didit_test_registered_actions']['before_woocommerce_pay'] ?? [] as $entry) {
+      call_user_func($entry[0]);
+    }
+    $hooked = $GLOBALS['didit_test_registered_filters']['woocommerce_order_needs_payment'];
+    check([] !== $hooked, 'the order-pay page is checked');
+    $payable = true;
+    foreach ($hooked as $entry) {
+      $payable = call_user_func($entry[0], $payable, $order);
+    }
+    $_GET = [];
+    return (bool) $payable;
+  };
+  $_COOKIE['didit_verification_owner'] = str_repeat('0', 64);
+  check(!$page_payable($pay_order('checkout-draft', 777), false), 'the receipt page is not shown for an unverified draft order');
+  check(!$page_payable($pay_order('checkout-draft', 777), true), 'the payment form is not shown for an unverified draft order');
+  check($page_payable($pay_order('checkout-draft', 777, $verified_meta), false), 'the receipt page is shown for a verified draft order');
+  check($page_payable($pay_order('checkout-draft', 111), false), 'the receipt page is shown for a draft order with only non-required products');
+  check($page_payable($pay_order('pending', 777), false) && $page_payable($pay_order('failed', 777), true), 'the page is unchanged for every other order');
+  $verify_browser('1');
+  check($page_payable($pay_order('checkout-draft', 777), true), 'the payment form is shown to a shopper who verified in this browser');
+  check(!$page_payable($pay_order('checkout-draft', 777), false), 'the receipt page waits until that verification is on the order');
+
+  // Verification after purchase: a draft order is marked like an order placed at checkout.
+  $GLOBALS['didit_test_options']['didit_wc_mode'] = 'after_purchase';
+  $GLOBALS['didit_test_options']['didit_wc_hold'] = true;
+  $GLOBALS['didit_test_registered_actions'] = [];
+  $plugin->wc_hooks();
+  $draft = $pay_order('checkout-draft', 777);
+  check($page_payable($draft, true) && !$page_payable($draft, false), 'after purchase: a draft order starts at the payment form');
+  check($order_pay($draft) && 'yes' === $draft->get_meta('_didit_requires_verification') && ['identity'] === Didit_Verify_Actions::hold_reasons($draft),
+    'after purchase: a draft order paid on the order-pay page is marked and held for verification');
+  check($page_payable($draft, false), 'after purchase: the receipt page follows once the order is marked');
+  foreach ([['pending', 777], ['checkout-draft', 111]] as $case) {
+    $other = $pay_order(...$case);
+    check($order_pay($other) && [] === $other->meta, "after purchase: a {$case[0]} order with product {$case[1]} is left alone");
+  }
+
+  // AML screening also starts for a draft order, but not for one that was refused.
+  $GLOBALS['didit_test_options']['didit_wc_mode'] = 'off';
+  $GLOBALS['didit_test_options']['didit_aml_enabled'] = true;
+  $GLOBALS['didit_test_options']['didit_aml_hold'] = true;
+  $GLOBALS['didit_test_registered_actions'] = [];
+  $plugin->wc_hooks();
+  Didit_Verify_Actions::wc_hooks();
+  $draft = $pay_order('checkout-draft', 777);
+  check($order_pay($draft) && ['aml'] === Didit_Verify_Actions::hold_reasons($draft), 'a draft order paid on the order-pay page is screened');
+  $pending = $pay_order('pending', 777);
+  check($order_pay($pending) && [] === $pending->meta, 'an order in another status is not screened again');
+  $GLOBALS['didit_test_options']['didit_wc_mode'] = 'checkout';
+  $GLOBALS['didit_test_registered_actions'] = [];
+  $plugin->wc_hooks();
+  Didit_Verify_Actions::wc_hooks();
+  $_COOKIE['didit_verification_owner'] = str_repeat('0', 64);
+  $draft = $pay_order('checkout-draft', 777);
+  check(!$order_pay($draft) && '' === $draft->get_meta('_didit_aml_requested'), 'a refused draft order is not screened');
 
   echo $GLOBALS['didit_test_passed'] . " passed\n";
 }

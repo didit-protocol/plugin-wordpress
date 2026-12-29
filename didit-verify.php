@@ -2863,7 +2863,11 @@ final class Didit_Verify
       add_filter('render_block_woocommerce/checkout-actions-block', [$this, 'wc_block_checkout_field']);
       add_action('woocommerce_store_api_checkout_update_order_from_request', [$this, 'wc_block_validate_checkout'], 10, 2);
       add_action('woocommerce_store_api_checkout_order_processed', [$this, 'wc_block_save_order_meta']);
+    }
+
+    if ('off' !== $this->wc_mode()) {
       add_action('woocommerce_before_pay_action', [$this, 'wc_validate_order_pay']);
+      add_action('before_woocommerce_pay', [$this, 'wc_guard_order_pay_page'], 5);
     }
 
     if ('after_purchase' === $this->wc_mode()) {
@@ -3716,18 +3720,56 @@ final class Didit_Verify
   }
 
   /**
-   * The order-pay page runs none of the checkout hooks, so a draft order is checked here.
-   * An error notice stops the payment. Orders in any other status are left alone: they
-   * passed checkout or were created by the shop.
+   * The order-pay page runs none of the checkout hooks, so a draft order goes through them
+   * here. An error notice stops the payment. Orders in any other status are left alone:
+   * they passed checkout or were created by the shop.
    */
   public function wc_validate_order_pay($order)
   {
-    if ($order->has_status('checkout-draft') && $this->wc_block_requires_verification($order)) {
+    if (!$order->has_status('checkout-draft')) {
+      return;
+    }
+    if ('after_purchase' === $this->wc_mode()) {
+      $this->wc_mark_order_pending_verification($order);
+      return;
+    }
+    if (!$this->wc_block_requires_verification($order)) {
+      return;
+    }
+    // A shopper who already verified in this browser is not asked again.
+    $session_id = $this->approved_checkout_session('');
+    if ('' !== $session_id) {
+      $this->attach_checkout_session($order, $session_id);
+    }
+    if ($this->wc_block_requires_verification($order)) {
       wc_add_notice(
         __('Please complete identity verification before placing your order.', 'didit-verify'),
         'error'
       );
     }
+  }
+
+  /** While WooCommerce renders the order-pay page, a draft order is payable once it is verified. */
+  public function wc_guard_order_pay_page()
+  {
+    add_filter('woocommerce_order_needs_payment', [$this, 'wc_draft_needs_payment'], 10, 2);
+  }
+
+  /**
+   * WooCommerce then shows its own "cannot be paid for" message instead of the payment
+   * form or the gateway's receipt page.
+   */
+  public function wc_draft_needs_payment($needs_payment, $order)
+  {
+    if (!$needs_payment || !$order->has_status('checkout-draft')) {
+      return $needs_payment;
+    }
+    // The form posts to wc_validate_order_pay(), the receipt page to the gateway.
+    $is_form = isset($_GET['pay_for_order']); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- selects the page WooCommerce renders.
+    if ('after_purchase' === $this->wc_mode()) {
+      return $is_form || $order->get_meta('_didit_requires_verification') || !$this->wc_order_requires_verification($order);
+    }
+    return !$this->wc_block_requires_verification($order) || ($is_form && '' !== $this->visitor_checkout_approval());
   }
 
   public function wc_block_save_order_meta($order)
