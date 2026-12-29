@@ -59,6 +59,7 @@ internal('store_session', $id, $record);
 check(!internal('checkout_session_is_approved', $id), 'used checkout session cannot create another order');
 check(claim(['bad']) instanceof WP_Error, 'malformed array input fails safely');
 $record['event_timestamp'] = time();
+$record['revision'] = 'recorded-by-this-version';
 internal('store_session', $id, $record);
 internal('apply_confirmed_status', $id, $record, 'Approved', time() - 60);
 check('Not Started' === internal('stored_session', $id)['status'], 'older signed delivery cannot overwrite newer state');

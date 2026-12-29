@@ -3073,7 +3073,8 @@ final class Didit_Verify
     // phpcs:ignore WordPress.Security.NonceVerification.Missing
     $session_id = $validated ?: $this->checkout_session_for_request(sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? '')));
     $order = wc_get_order($order_id);
-    if ($order && $session_id && !$this->attach_checkout_session($order, $session_id) && $validated) {
+    if ($order && $session_id && !$this->attach_checkout_session($order, $session_id) && $validated
+      && 'Approved' !== $this->confirmed_order_status($order)) {
       // The approval ended after the checkout was validated. As a draft the order cannot be
       // paid from another page without the check, and WooCommerce removes it later.
       $order->set_status('checkout-draft');
@@ -3874,7 +3875,7 @@ final class Didit_Verify
       }
       return;
     }
-    if (!$this->attach_checkout_session($order, $session_id)) {
+    if (!$this->attach_checkout_session($order, $session_id) && 'Approved' !== $this->confirmed_order_status($order)) {
       $this->wc_block_throw_verification_required();
     }
   }

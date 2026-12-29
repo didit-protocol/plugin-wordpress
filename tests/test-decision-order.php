@@ -34,8 +34,8 @@ function new_session(array $fields = []): string {
   $GLOBALS['didit_test_api_calls'] = [];
   return $id;
 }
-function decision($id, $status) {
-  return ['response' => ['code' => 200], 'body' => json_encode(['session_id' => $id, 'session_kind' => 'user', 'status' => $status, 'workflow_id' => 'wf'])];
+function decision($id, $status, $answered_at = null) {
+  return ['response' => ['code' => 200], 'headers' => ['date' => gmdate('D, d M Y H:i:s', $answered_at ?: time()) . ' GMT'], 'body' => json_encode(['session_id' => $id, 'session_kind' => 'user', 'status' => $status, 'workflow_id' => 'wf'])];
 }
 /** Didit's answers in the order they are asked for; the last one repeats. A callable runs during its read. */
 function didit_answers(...$answers) {
@@ -169,6 +169,209 @@ Didit_Verify::init()->confirm_session($id, $order);
 didit_answers(decision($id, 'Declined'));
 delivery($id, 'Declined', time() - 120);
 expect('Declined' === $order->get_meta('_didit_status') && 'processing' === $order->status, 'an order in processing records the later status and stays in processing');
+
+/* ── A revocation always ends an approval, in the three ways the two can cross ── */
+
+// The approval is stamped two seconds ahead of the later revocation (a fast shop clock).
+foreach (['read' => true, 'not read' => false] as $how => $readable) {
+  $id = new_session();
+  didit_answers(decision($id, 'Approved'));
+  browser_check($id);
+  didit_answers($readable ? decision($id, 'Declined') : new WP_Error('offline'));
+  delivery($id, 'Declined', time() - 2);
+  expect('Declined' === status_of($id) && !verified(), "fast shop clock by two seconds: the later revocation is recorded, its decision $how");
+}
+
+// Equal clocks, a slow browser check, and the revocation sent during it arrives after it.
+foreach (['read' => true, 'not read' => false] as $how => $readable) {
+  $id = new_session();
+  $sent = 0;
+  didit_answers(function () use ($id, &$sent) {
+    $sent = time();
+    sleep(2);
+    return decision($id, 'Approved');
+  });
+  browser_check($id);
+  didit_answers($readable ? decision($id, 'Declined') : new WP_Error('offline'));
+  delivery($id, 'Declined', $sent);
+  expect('Declined' === status_of($id) && !verified(), "slow browser check: a revocation that arrives after it is recorded, its decision $how");
+}
+
+// The revocation lands during the browser check.
+$id = new_session();
+didit_answers(function () use ($id) {
+  didit_answers(decision($id, 'Declined'));
+  delivery($id, 'Declined', time());
+  return decision($id, 'Approved');
+});
+browser_check($id);
+expect('Declined' === status_of($id) && !verified(), 'a revocation that lands during the browser check is not overwritten');
+
+/* ── Didit cannot be read ── */
+
+// The shop's clock says nothing here: Didit's own answer time is compared with the delivery's.
+$id = new_session();
+didit_answers(decision($id, 'Approved'));
+browser_check($id);
+didit_answers(new WP_Error('offline'));
+expect(is_503(delivery($id, 'In Review', time() - 60)) && verified(), 'a delivery sent before Didit\'s last answer does not withdraw the approval, and is retried');
+expect(is_503(delivery($id, 'In Review', time() + 1)) && !verified(), 'a delivery sent after it does');
+
+// Without Didit's answer time the approval is withdrawn: never keep one that may have ended.
+$id = new_session();
+$undated = decision($id, 'Approved');
+unset($undated['headers']);
+didit_answers($undated);
+browser_check($id);
+didit_answers(new WP_Error('offline'));
+delivery($id, 'In Review', time() - 60);
+expect(!verified(), 'an answer without a time does not hold back a revocation');
+
+// A session stored by an earlier version carries the time of the shop's clock.
+$id = new_session(['status' => 'Approved', 'session_kind' => 'user', 'event_timestamp' => time() + 120]);
+$GLOBALS['didit_test_user_meta']['42|_didit_session_id'] = $GLOBALS['didit_test_user_meta']['42|_didit_confirmed_session_id'] = $id;
+expect(verified(), 'an approval stored by an earlier version still counts');
+didit_answers(new WP_Error('offline'));
+delivery($id, 'Declined', time());
+expect('Declined' === status_of($id) && !verified(), 'a session stored by an earlier version accepts a revocation whatever its stored time');
+
+// A workflow lookup that could not record its answer is asked again, not an hour later.
+$id = new_session(['status' => 'Approved', 'workflow_id' => '']);
+$touch = function () use ($id, &$touch) {
+  $stored = didit_test_internal('stored_session', $id);
+  didit_test_internal('store_session', $id, array_merge($stored, ['revision' => uniqid('', true)]));
+  return decision($id, 'Approved');
+};
+$GLOBALS['didit_test_api_response'] = $touch;
+Didit_Verify::init()->session_workflow($id, didit_test_internal('stored_session', $id));
+didit_answers(decision($id, 'Approved'));
+expect('wf' === Didit_Verify::init()->session_workflow($id, didit_test_internal('stored_session', $id)), 'a workflow lookup that kept changing is repeated on the next request');
+
+/* ── A session that is being used for an order or an account ── */
+
+if (!function_exists('maybe_unserialize')) {
+  function maybe_unserialize($value) { return $value; }
+}
+/** The options table as other requests see it, apart from the copies this request cached. */
+class Didit_Test_Shared_Options {
+  public $options = 'wp_options';
+  public $rows = [];
+  public function prepare($sql, ...$args) { return [$sql, $args]; }
+  public function get_var($q) { return $this->rows[$q[1][0]] ?? null; }
+  public function query($q) {
+    list($sql, $args) = $q;
+    if (0 === strpos($sql, 'INSERT IGNORE') && !isset($this->rows[$args[0]])) {
+      $this->rows[$args[0]] = $args[1];
+      return 1;
+    }
+    if (0 === strpos($sql, 'DELETE') && ($this->rows[$args[0]] ?? null) === $args[1]) {
+      unset($this->rows[$args[0]]);
+      return 1;
+    }
+    return 0;
+  }
+}
+class Didit_Test_Placed_Order extends Didit_Test_Order {
+  public $status = 'pending';
+  public $on_save = null;
+  public function set_status($status) { $this->status = $status; }
+  public function save() { if ($this->on_save) { ($this->on_save)(); } }
+}
+$plugin = Didit_Verify::init();
+$GLOBALS['didit_test_options']['didit_wc_mode'] = 'checkout';
+$GLOBALS['didit_test_options']['didit_placements'] = ['checkout' => 'wf', 'registration' => 'wf'];
+$GLOBALS['didit_test_options']['didit_registration_enabled'] = true;
+$GLOBALS['didit_test_options']['users_can_register'] = true;
+$GLOBALS['didit_test_current_user'] = 0;
+
+/** Another request stores this status after the current one read the session. */
+function lands_elsewhere($id, $status) {
+  $GLOBALS['wpdb'] = new Didit_Test_Shared_Options();
+  $GLOBALS['wpdb']->rows[Didit_Verify::init()->session_key($id)] = array_merge(didit_test_internal('stored_session', $id), ['status' => $status, 'revision' => 'elsewhere']);
+}
+$place = [
+  'classic checkout' => function ($order, $id, $between) use ($plugin) {
+    $_POST = ['didit_session_id' => $id];
+    $plugin->wc_validate_checkout();
+    $between();
+    $plugin->wc_save_order_meta($order->get_id());
+  },
+  'block checkout' => function ($order, $id, $between) use ($plugin) {
+    $plugin->wc_block_validate_checkout($order, ['extensions' => ['didit-verify' => ['sessionId' => $id]]]);
+    $between();
+    $plugin->wc_block_save_order_meta($order);
+  },
+];
+$number = 600;
+foreach ($place as $where => $run) {
+  $id = new_session(['user_id' => 0, 'placement' => 'checkout']);
+  didit_answers(decision($id, 'Approved'));
+  $order = new Didit_Test_Placed_Order(++$number);
+  $refused = false;
+  try {
+    $run($order, $id, function () use ($id) { lands_elsewhere($id, 'Declined'); });
+  } catch (Throwable $e) {
+    $refused = true;
+  }
+  unset($GLOBALS['wpdb']);
+  expect($refused, "$where: an approval that ended after validation stops the payment");
+  expect('' === $order->get_meta('_didit_confirmed_session_id'), "$where: and the order is not marked approved");
+  expect(empty(didit_test_internal('stored_session', $id)['consumed_order_id']), "$where: and the later status is not overwritten");
+  if ('classic checkout' === $where) {
+    expect('checkout-draft' === $order->status, "$where: the refused order stays a draft, which the order-pay page checks");
+  }
+
+  $id = new_session(['user_id' => 0, 'placement' => 'checkout']);
+  didit_answers(decision($id, 'Approved'));
+  $order = new Didit_Test_Placed_Order(++$number);
+  $locked = false;
+  $order->on_save = function () use ($id, &$locked) { $locked = $locked || isset($GLOBALS['didit_test_options'][Didit_Verify::init()->session_lock($id)]); };
+  // Another request holds the order's lock: the session's holder does not wait for it here.
+  $GLOBALS['didit_test_options'][Didit_Verify_Actions::order_lock($number)] = (time() + 30) . '|other';
+  $started = microtime(true);
+  $run($order, $id, function () {});
+  unset($GLOBALS['didit_test_options'][Didit_Verify_Actions::order_lock($number)]);
+  expect($id === $order->get_meta('_didit_confirmed_session_id') && 'pending' === $order->status, "$where: a standing approval is recorded on the order");
+  expect($locked, "$where: session and order are written under the session's lock");
+  expect(microtime(true) - $started < 5, "$where: without waiting for the order's lock");
+  didit_answers(decision($id, 'Declined'));
+  delivery($id, 'Declined', time());
+  expect('Declined' === $order->get_meta('_didit_status'), "$where: a status that arrives next reaches the order");
+}
+
+// Erasure takes the order's lock first and releases it before it needs the session's.
+$held = null;
+$GLOBALS['didit_test_filters'] = [];
+$order->on_save = function () use ($id, &$held) { $held = isset($GLOBALS['didit_test_options'][Didit_Verify::init()->session_lock($id)]); };
+didit_test_internal('erase_order_results', $order);
+expect(false === $held && false === didit_test_internal('stored_session', $id), 'erasure never holds the order\'s and the session\'s lock together');
+
+// Registration.
+$id = new_session(['user_id' => 0, 'placement' => 'registration', 'status' => 'Approved', 'session_kind' => 'user']);
+$_POST = ['didit_registration_session_id' => $id];
+lands_elsewhere($id, 'Declined');
+Didit_Verify_Placements::bind_registration_session(77);
+unset($GLOBALS['wpdb']);
+expect(!$plugin->is_user_verified(77) && 0 === (int) didit_test_internal('stored_session', $id)['user_id'], 'registration: an approval that ended after validation is not given to the account');
+$id = new_session(['user_id' => 0, 'placement' => 'registration', 'status' => 'Approved', 'session_kind' => 'user']);
+$_POST = ['didit_registration_session_id' => $id];
+Didit_Verify_Placements::bind_registration_session(78);
+expect($plugin->is_user_verified(78), 'registration: a standing approval is given to the account');
+
+// The order's lock stays busy: the status is not confirmed to Didit until the order has it.
+$order = new Didit_Test_Order(701);
+$id = new_session(['user_id' => 0, 'order_id' => 701]);
+$order->update_meta_data('_didit_session_id', $id);
+didit_answers(decision($id, 'Approved'));
+$plugin->confirm_session($id, $order);
+$lock = Didit_Verify_Actions::order_lock(701);
+$GLOBALS['didit_test_options'][$lock] = (time() + 60) . '|other';
+didit_answers(decision($id, 'Declined'), function () use ($id, $lock) {
+  unset($GLOBALS['didit_test_options'][$lock]);
+  return decision($id, 'Declined');
+});
+$response = delivery($id, 'Declined', time());
+expect(is_array($response) && 'Declined' === $order->get_meta('_didit_status'), 'a delivery is accepted only once its order has the status');
 
 echo "$passed passed, $failed failed\n";
 exit($failed ? 1 : 0);
