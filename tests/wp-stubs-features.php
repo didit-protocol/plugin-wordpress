@@ -95,7 +95,7 @@ function didit_test_internal($name, ...$args) {
 
 $GLOBALS['didit_test_passed'] = 0;
 function check($condition, $label) {
-  if (!$condition) { echo "FAIL $label\n"; return; }
+  if (!$condition) { fwrite(STDERR, "FAIL $label\n"); exit(1); }
   $GLOBALS['didit_test_passed']++;
   echo "PASS $label\n";
 }
