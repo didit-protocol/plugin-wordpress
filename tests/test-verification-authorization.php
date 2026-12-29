@@ -99,7 +99,9 @@ signed_status($id, 'Declined', time() + 1);
 check(Didit_Verify::init()->is_user_verified(42), 'a superseded session cannot revoke the new approval');
 check($pending_id === get_user_meta(42, '_didit_confirmed_session_id', true), 'a superseded session cannot replace the active session');
 signed_status($pending_id, 'Declined', time() - 1);
-check(Didit_Verify::init()->is_user_verified(42), 'an older revocation cannot overwrite a newer approval');
+check(!Didit_Verify::init()->is_user_verified(42), 'the decision read now is recorded, whatever the time of the delivery');
+signed_status($pending_id, 'Approved', time());
+check(Didit_Verify::init()->is_user_verified(42), 'a later approval of the same session is recorded again');
 // Version 0.3.3 could already have recorded a revocation without updating user meta.
 $revoked_record = internal('stored_session', $pending_id);
 $revoked_record['status'] = 'Declined';
