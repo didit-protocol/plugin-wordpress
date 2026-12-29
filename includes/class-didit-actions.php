@@ -27,6 +27,7 @@ final class Didit_Verify_Actions
   {
     add_action('woocommerce_checkout_order_processed', [__CLASS__, 'maybe_schedule_aml'], 20, 1);
     add_action('woocommerce_store_api_checkout_order_processed', [__CLASS__, 'maybe_schedule_aml'], 20, 1);
+    add_action('woocommerce_before_pay_action', [__CLASS__, 'maybe_schedule_draft_aml'], 20, 1);
     add_filter('woocommerce_order_actions', [__CLASS__, 'order_actions'], 10, 1);
     add_action('woocommerce_order_action_didit_aml_screen', [__CLASS__, 'order_action_screen']);
     add_action('woocommerce_order_action_didit_release_hold', [__CLASS__, 'order_action_release']);
@@ -112,6 +113,14 @@ final class Didit_Verify_Actions
       as_enqueue_async_action(self::AML_HOOK, [$order->get_id()], 'didit-verify');
     } else {
       wp_schedule_single_event(time(), self::AML_HOOK, [$order->get_id()]);
+    }
+  }
+
+  /** A draft order paid on the order-pay page never ran the checkout hooks above. */
+  public static function maybe_schedule_draft_aml($order)
+  {
+    if ($order->has_status('checkout-draft') && 0 === wc_notice_count('error')) {
+      self::maybe_schedule_aml($order);
     }
   }
 
