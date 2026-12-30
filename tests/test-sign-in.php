@@ -195,4 +195,67 @@ ob_start();
 Didit_Verify::init()->user_profile_report($GLOBALS['didit_test_wp_users'][5]);
 check('' === ob_get_clean(), "nothing is shown on a profile the viewer cannot edit");
 
+// The whole callback: which account a verified address reaches.
+class Didit_Test_Redirect extends Exception {}
+function wp_safe_redirect($url) { throw new Didit_Test_Redirect($url); }
+if (!function_exists('add_query_arg')) { function add_query_arg($key, $value, $url) { return $url . (false === strpos($url, '?') ? '?' : '&') . $key . '=' . rawurlencode($value); } }
+if (!function_exists('wp_validate_redirect')) { function wp_validate_redirect($url, $default = '') { return $url ?: $default; } }
+/** Run a sign-in through the callback; returns the error code, or the ID of the account that got the login cookie. */
+function sign_in($sub, $email, $verified = true, $link_user = 0) {
+  global $issuer;
+  $GLOBALS['didit_test_auth_cookies'] = [];
+  $url = Didit_Verify_Sign_In::begin(['redirect_to' => '', 'link_user' => $link_user]);
+  parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
+  idp(['iss' => $issuer, 'aud' => 'app-123', 'sub' => $sub, 'nonce' => $query['nonce']],
+    ['sub' => $sub, 'application_id' => 'app-123', 'email' => $email, 'email_verified' => $verified]);
+  $_GET = ['state' => $query['state'], 'code' => 'code'];
+  try {
+    Didit_Verify_Sign_In::callback();
+  } catch (Didit_Test_Redirect $redirect) {
+    parse_str((string) parse_url($redirect->getMessage(), PHP_URL_QUERY), $answer);
+    return $answer['didit_error'] ?? ($GLOBALS['didit_test_auth_cookies'][0] ?? 'no cookie');
+  }
+  return 'no redirect';
+}
+function add_account($id, $email, array $caps = []) {
+  $GLOBALS['didit_test_wp_users'][$id] = (object) ['ID' => $id, 'user_login' => 'account' . $id, 'user_email' => $email];
+  $GLOBALS['didit_test_users'][$id] = '';
+  $GLOBALS['didit_test_caps'][$id] = $caps;
+}
+function link_of($id) { return get_user_meta($id, Didit_Verify_Sign_In::link_meta_key()); }
+
+$opts['users_can_register'] = false;
+add_account(20, 'lee@mail.example.test');
+foreach ([
+  'a non-ASCII domain label' => 'lee@mail.漢字.example.test',
+  'a non-ASCII letter in the domain' => 'lee@mailé.example.test',
+  'a quoted local part' => '"lee@mail."@example.test',
+  'a quoted local part that holds a domain' => '"lee@mail.exa"@mple.test',
+  'a space around it' => ' lee@mail.example.test',
+] as $label => $address) {
+  check('unverified_email' === sign_in('sub-20', $address) && '' === link_of(20), "an address with $label reaches no existing account");
+}
+check('no_account' === sign_in('sub-20', 'lee@mail.xn--p8s937b.example.test') && '' === link_of(20), 'the ASCII form of a domain is an address of its own');
+check('unverified_email' === sign_in('sub-20', ['lee@mail.example.test']), 'an address that is not text is refused');
+check('unverified_email' === sign_in('sub-20', 'lee@mail.example.test', false), 'an unverified address is refused');
+check(20 === sign_in('sub-20', 'LEE@Mail.example.test') && '' !== link_of(20), 'the exact address signs in, whatever its case');
+add_account(21, "o'neil+shop@example.test");
+$GLOBALS['didit_test_filters']['pre_user_email'] = 'addslashes'; // WordPress returns the stored form slashed.
+check(21 === sign_in('sub-21', "o'neil+shop@example.test"), 'an apostrophe and a plus sign are part of an ordinary address');
+
+$opts['users_can_register'] = true;
+$accounts = count($GLOBALS['didit_test_wp_users']);
+check('unverified_email' === sign_in('sub-22', 'kim@mail.漢字.example.test') && $accounts === count($GLOBALS['didit_test_wp_users']), 'no account is created with a changed address');
+$GLOBALS['didit_test_filters']['pre_user_email'] = function ($email) { return str_replace('&', '&amp;', $email); };
+check('unverified_email' === sign_in('sub-22', 'kim&co@example.test') && $accounts === count($GLOBALS['didit_test_wp_users']), 'no account is created when WordPress would store another form');
+unset($GLOBALS['didit_test_filters']['pre_user_email']);
+$created = sign_in('sub-22', 'kim@example.test');
+check(is_int($created) && 'kim@example.test' === $GLOBALS['didit_test_wp_users'][$created]->user_email, 'a new account has the verified address');
+$opts['users_can_register'] = false;
+
+add_account(23, 'renée@example.test');
+$GLOBALS['didit_test_email_collation'] = function ($a, $b) { return str_replace('é', 'e', strtolower($a)) === str_replace('é', 'e', strtolower($b)); };
+check('unverified_email' === sign_in('sub-23', 'renee@example.test') && '' === link_of(23), 'an account the database only treats as equal is not the same address');
+unset($GLOBALS['didit_test_email_collation']);
+
 echo $GLOBALS['didit_test_passed'] . " passed\n";

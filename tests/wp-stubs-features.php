@@ -18,7 +18,20 @@ $GLOBALS['didit_test_cookies_set'] = [];
 function _n($single, $plural, $number) { return 1 === (int) $number ? $single : $plural; }
 function esc_url($url) { return htmlspecialchars((string) $url, ENT_QUOTES, 'UTF-8'); }
 function esc_attr__($text) { return $text; }
-function sanitize_email($email) { $email = trim((string) $email); return filter_var($email, FILTER_VALIDATE_EMAIL) ? $email : ''; }
+/** The steps of WordPress's own sanitize_email(), which cleans an address instead of refusing it. */
+function sanitize_email($email) {
+  $email = (string) $email;
+  if (strlen($email) < 6 || false === strpos($email, '@', 1)) { return ''; }
+  list($local, $domain) = explode('@', $email, 2);
+  $local = preg_replace('/[^a-zA-Z0-9!#$%&\'*+\/=?^_`{|}~\.-]/', '', $local);
+  $domain = trim(preg_replace('/\.{2,}/', '', $domain), " \t\n\r\0\x0B.");
+  $subs = [];
+  foreach (explode('.', $domain) as $sub) {
+    $sub = preg_replace('/[^a-z0-9-]+/i', '', trim($sub, " \t\n\r\0\x0B-"));
+    if ('' !== $sub) { $subs[] = $sub; }
+  }
+  return '' === $local || count($subs) < 2 ? '' : $local . '@' . implode('.', $subs);
+}
 function is_email($email) { return (bool) filter_var($email, FILTER_VALIDATE_EMAIL); }
 function sanitize_key($key) { return preg_replace('/[^a-z0-9_\-]/', '', strtolower((string) $key)); }
 function sanitize_user($user) { return preg_replace('/[^A-Za-z0-9_.\-@]/', '', (string) $user); }
@@ -36,7 +49,9 @@ function user_can($user, $cap) { return in_array($cap, $GLOBALS['didit_test_caps
 function is_super_admin($id = 0) { return false; }
 function get_user_by($field, $value) {
   foreach ($GLOBALS['didit_test_wp_users'] as $user) {
-    if ('email' === $field && strtolower($user->user_email) === strtolower($value)) { return $user; }
+    // Tests may set how the database compares two addresses; by default only the case is ignored.
+    $same = $GLOBALS['didit_test_email_collation'] ?? function ($a, $b) { return strtolower($a) === strtolower($b); };
+    if ('email' === $field && $same($user->user_email, $value)) { return $user; }
   }
   return false;
 }
