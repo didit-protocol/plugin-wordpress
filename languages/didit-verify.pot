@@ -100,8 +100,8 @@ msgid "Phone and email"
 msgstr ""
 
 #: didit-verify.php:188
-#: includes/class-didit-sign-in.php:153
-#: includes/class-didit-sign-in.php:163
+#: includes/class-didit-sign-in.php:162
+#: includes/class-didit-sign-in.php:162
 msgid "Sign in with Didit"
 msgstr ""
 
@@ -1387,90 +1387,94 @@ msgstr ""
 msgid "Not started"
 msgstr ""
 
-#: includes/class-didit-sign-in.php:127
+#: includes/class-didit-sign-in.php:136
 msgid "Show \"Sign in with Didit\" on the WordPress login page"
 msgstr ""
 
-#: includes/class-didit-sign-in.php:128
+#: includes/class-didit-sign-in.php:137
 msgid "Publishable key (Authentication → Developers)"
 msgstr ""
 
-#: includes/class-didit-sign-in.php:130
+#: includes/class-didit-sign-in.php:139
 msgid "Application ID"
 msgstr ""
 
-#: includes/class-didit-sign-in.php:132
+#: includes/class-didit-sign-in.php:141
 msgid "Turn on Authentication for the application in the Didit Console and register this exact redirect URL:"
 msgstr ""
 
 #. translators: %s: sign-in address.
-#: includes/class-didit-sign-in.php:134
+#: includes/class-didit-sign-in.php:143
 #, php-format
 msgid "Sign-in address: %s"
 msgstr ""
 
-#: includes/class-didit-sign-in.php:138
+#: includes/class-didit-sign-in.php:147
 msgid "People sign in with the methods the Didit application allows, including passkeys. An account links by its verified email, except accounts that can manage the site: those link from their own profile. New accounts are only created when anyone can register."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:164
+#: includes/class-didit-sign-in.php:173
 msgid "Linked to a Didit identity."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:164
+#: includes/class-didit-sign-in.php:173
 msgid "Not linked."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:169
+#: includes/class-didit-sign-in.php:178
 msgid "Unlink"
 msgstr ""
 
-#: includes/class-didit-sign-in.php:175
+#: includes/class-didit-sign-in.php:184
 msgid "Link my Didit identity"
 msgstr ""
 
-#: includes/class-didit-sign-in.php:186
+#: includes/class-didit-sign-in.php:195
 #: includes/class-didit-workflows.php:235
 msgid "You are not allowed to do this."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:197
+#: includes/class-didit-sign-in.php:206
 msgid "Sign in with Didit is not available right now."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:198
+#: includes/class-didit-sign-in.php:207
 msgid "The Didit sign-in expired or was already used. Please try again."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:199
+#: includes/class-didit-sign-in.php:208
 msgid "The Didit sign-in did not complete."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:200
+#: includes/class-didit-sign-in.php:209
 msgid "Your Didit account has no verified email, so it cannot be matched to an account here."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:201
+#: includes/class-didit-sign-in.php:210
 msgid "This account can manage the site. Log in with your password and link Didit from your profile."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:202
+#: includes/class-didit-sign-in.php:211
+msgid "Your link to Didit must be made again. Log in with your password, unlink Didit in your profile and link it again."
+msgstr ""
+
+#: includes/class-didit-sign-in.php:212
 msgid "This account is linked to another Didit identity."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:203
+#: includes/class-didit-sign-in.php:213
 msgid "No account here uses this email, and registration is closed."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:204
+#: includes/class-didit-sign-in.php:214
 msgid "Please create your account with the registration form first."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:205
+#: includes/class-didit-sign-in.php:215
 msgid "This account cannot sign in here."
 msgstr ""
 
-#: includes/class-didit-sign-in.php:206
+#: includes/class-didit-sign-in.php:216
 msgid "This account is shared with other sites of this network. Log in with your password and link Didit from your profile first."
 msgstr ""
 

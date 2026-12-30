@@ -94,13 +94,13 @@ check($link_key === Didit_Verify_Sign_In::link_meta_key(), 'links are stored per
 $user = Didit_Verify_Sign_In::resolve_user('sub-1', 'jane@example.test', true);
 check(6 === $user->ID && hash('sha256', $issuer . '|sub-1') === get_user_meta(6, $link_key), 'a verified email links a customer account, bound to the issuer');
 $user = Didit_Verify_Sign_In::resolve_user('sub-1', 'unrelated@example.test', true);
-check(is_object($user) && 6 === $user->ID, 'a linked identity signs in without an email match');
+check(is_wp_error($user) && 'link_again' === $user->get_error_code(), 'a link made by email is not used for another address');
 $result = Didit_Verify_Sign_In::resolve_user('sub-2', 'jane@example.test', true);
 check(is_wp_error($result) && 'linked_elsewhere' === $result->get_error_code(), 'an account linked to another Didit identity is not taken over');
 $GLOBALS['didit_test_user_meta']['5|_didit_auth_sub'] = 'sub-admin';
 $result = Didit_Verify_Sign_In::resolve_user('sub-admin', 'other@example.test', true);
 check(is_wp_error($result) && 'no_account' === $result->get_error_code(), 'a legacy subject-only link no longer signs in');
-$GLOBALS['didit_test_user_meta']['5|' . $link_key] = Didit_Verify_Sign_In::link_value('sub-admin');
+$GLOBALS['didit_test_user_meta']['5|' . $link_key] = Didit_Verify_Sign_In::owner_link_value('sub-admin');
 $user = Didit_Verify_Sign_In::resolve_user('sub-admin', 'other@example.test', true);
 check(5 === $user->ID, 'an administrator who linked from the profile signs in');
 
@@ -257,5 +257,34 @@ add_account(23, 'renée@example.test');
 $GLOBALS['didit_test_email_collation'] = function ($a, $b) { return str_replace('é', 'e', strtolower($a)) === str_replace('é', 'e', strtolower($b)); };
 check('unverified_email' === sign_in('sub-23', 'renee@example.test') && '' === link_of(23), 'an account the database only treats as equal is not the same address');
 unset($GLOBALS['didit_test_email_collation']);
+
+// Links that already exist.
+$earlier = function ($sub) use ($issuer) { return hash('sha256', $issuer . '|' . $sub); }; // The form of 0.4.0 to 0.4.2.
+check(20 === sign_in('sub-20', 'lee@mail.example.test'), 'a link made by email is used again while the address is the same');
+$GLOBALS['didit_test_wp_users'][20]->user_email = 'lee.new@example.test';
+check('link_again' === sign_in('sub-20', 'lee@mail.example.test'), 'a link made by email ends when the account has another address');
+$GLOBALS['didit_test_wp_users'][20]->user_email = 'lee@mail.example.test';
+check('link_again' === sign_in('sub-20', 'lee@mail.example.test', false), 'a link made by email needs a verified address');
+add_account(30, 'pat@example.test');
+update_user_meta(30, $link_key, $earlier('sub-30'));
+check('link_again' === sign_in('sub-30', 'pat@漢字.example.test') && 'link_again' === sign_in('sub-30', 'pat@home.example.test'), 'a link of an earlier version is not used for another address');
+check(30 === sign_in('sub-30', 'Pat@example.test'), 'a link of an earlier version is used while the address is the same');
+$GLOBALS['didit_test_caps'][30] = ['manage_options'];
+check('link_again' === sign_in('sub-30', 'pat@example.test'), 'an account that can manage the site needs a link made from the profile');
+foreach (['edit_users', 'promote_users'] as $cap) {
+  $GLOBALS['didit_test_caps'][30] = [$cap];
+  check('link_again' === sign_in('sub-30', 'pat@example.test'), "the same holds for $cap");
+}
+$GLOBALS['didit_test_current_user'] = 30;
+delete_user_meta(30, $link_key);
+sign_in('sub-30', 'private@home.example.test', true, 30);
+check(Didit_Verify_Sign_In::owner_link_value('sub-30') === link_of(30), 'a link made from the profile is stored as one');
+$GLOBALS['didit_test_current_user'] = 0;
+check(30 === sign_in('sub-30', 'private@home.example.test') && 30 === sign_in('sub-30', 'pat@漢字.example.test') && 30 === sign_in('sub-30', null, false),
+  'a link made from the profile signs in whatever the Didit address is');
+$GLOBALS['didit_test_multisite'] = true;
+check(30 === sign_in('sub-30', 'private@home.example.test') && 20 === sign_in('sub-20', 'lee@mail.example.test') && 'link_again' === sign_in('sub-20', 'other@example.test'), 'the same rules hold on multisite');
+$GLOBALS['didit_test_multisite'] = false;
+check(in_array('link_again', array_keys(Didit_Verify_Sign_In::error_messages()), true), 'the person is told to link again');
 
 echo $GLOBALS['didit_test_passed'] . " passed\n";
