@@ -4,7 +4,7 @@ Tags: kyc, identity verification, age verification, woocommerce, aml
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.4.2
+Stable tag: 0.4.3
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -145,6 +145,11 @@ When the camera cannot start inside a frame, for example the liveness step on so
 
 == Changelog ==
 
+= 0.4.3 =
+* Security update for Sign in with Didit, please update now.
+* Administrators, shop managers and everyone else who can manage the site must link Didit again: log in with your password, open your profile, choose Unlink under Sign in with Didit, then Link my Didit identity. Password login works as before.
+* Other people sign in as before while their Didit account and their account on your site have the same email. If the login page asks someone to link again, they follow the same steps.
+
 = 0.4.2 =
 * Fixed: WooCommerce Block Checkout verification is now enforced inside WooCommerce's Store API checkout handler instead of matching raw request paths, covering all route forms, method overrides, and Store API batch requests.
 * Fixed: guest verification sessions are bound to each shopper's browser identifier so separate guests on a shared network always receive independent sessions.
@@ -255,6 +260,9 @@ When the camera cannot start inside a frame, for example the liveness step on so
 * Language options for the verification UI.
 
 == Upgrade Notice ==
+
+= 0.4.3 =
+Security update for Sign in with Didit, please update now. Administrators and shop managers then log in with their password and link Didit again from their profile.
 
 = 0.4.0 =
 Choose a Didit workflow per placement, see every check's result on orders and profiles, and add optional AML screening, phone and email codes and Sign in with Didit.
