@@ -11,6 +11,9 @@ if (!defined('ABSPATH')) {
 final class Didit_Verify_Placements
 {
   const ENDPOINT = 'didit-verification';
+  /** User meta: the registration session a new account still waits to receive. */
+  const WAITING_META = '_didit_registration_waiting';
+  const BIND_HOOK = 'didit_bind_registration';
 
   /** @var Didit_Verify */
   private static $plugin;
@@ -22,6 +25,8 @@ final class Didit_Verify_Placements
     add_action('register_form', [__CLASS__, 'registration_box']);
     add_filter('registration_errors', [__CLASS__, 'registration_errors'], 10, 3);
     add_action('user_register', [__CLASS__, 'bind_registration_session'], 10, 1);
+    add_action(self::BIND_HOOK, [__CLASS__, 'finish_registration'], 10, 1);
+    add_action('init', [__CLASS__, 'finish_current_registration'], 20);
     // The first save adds the option instead of updating it, which fires add_option_*.
     foreach (['didit_my_account_enabled', 'didit_business_enabled'] as $option) {
       add_action('add_option_' . $option, [__CLASS__, 'flush_endpoints']);
@@ -184,13 +189,34 @@ final class Didit_Verify_Placements
       || !self::registration_session_is_approved($session_id, false)) {
       return;
     }
-    $plugin = self::$plugin;
-    $record = $plugin->stored_session($session_id);
-    $record['user_id'] = (int) $user_id;
-    $record['consumed_user_id'] = (int) $user_id;
-    $plugin->store_session($session_id, $record);
-    update_user_meta($user_id, '_didit_pending_session_id', $session_id);
-    $plugin->apply_confirmed_status($session_id, $record, 'Approved', (int) ($record['event_timestamp'] ?? 0), $record['report'] ?? null);
+    // Kept on the account until it is decided, so a session that is busy now, or a request
+    // that ends here, does not lose the approval.
+    update_user_meta($user_id, self::WAITING_META, ['session' => $session_id, 'owner' => self::$plugin->verification_owner(), 'since' => time()]);
+    self::finish_registration($user_id);
+  }
+
+  /** On the account's own requests too, for sites whose scheduled events do not run. */
+  public static function finish_current_registration()
+  {
+    $user_id = get_current_user_id();
+    if ($user_id) {
+      self::finish_registration($user_id, 1);
+    }
+  }
+
+  /** The session's current status is judged again under its lock before the account gets it. */
+  public static function finish_registration($user_id, $attempts = 200)
+  {
+    $user_id = (int) $user_id;
+    $waiting = $user_id ? get_user_meta($user_id, self::WAITING_META, true) : '';
+    if (!is_array($waiting) || empty($waiting['session']) || empty($waiting['owner'])) {
+      return;
+    }
+    if (null !== self::$plugin->attach_registration_session((string) $waiting['session'], $user_id, (string) $waiting['owner'], (int) $attempts)) {
+      delete_user_meta($user_id, self::WAITING_META);
+    } elseif ((int) ($waiting['since'] ?? 0) > time() - 2 * DAY_IN_SECONDS && function_exists('wp_schedule_single_event')) {
+      wp_schedule_single_event(time() + MINUTE_IN_SECONDS, self::BIND_HOOK, [$user_id]);
+    }
   }
 
   /* ── Age-restricted products and categories ── */
