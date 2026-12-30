@@ -53,6 +53,7 @@ require __DIR__ . '/../uninstall.php';
 
 $unscheduled = $GLOBALS['didit_test_unscheduled'];
 check(in_array(['wp', 'didit_aml_screen_order'], $unscheduled, true), 'WP-Cron AML events scheduled with an order ID are removed hook-wide');
+check(in_array(['wp', 'didit_wc_check_placement'], $unscheduled, true), 'scheduled order placement checks are removed');
 check(in_array(['wp', 'didit_wc_verification_reminder'], $unscheduled, true), 'WP-Cron reminders scheduled with an order ID are removed hook-wide');
 check(in_array(['as', 'didit_aml_screen_order'], $unscheduled, true), 'Action Scheduler AML jobs are removed');
 check([501, 502, 503] === $GLOBALS['didit_test_deleted_comments'], 'marked result notes and unmarked notes of earlier versions are deleted, each once');

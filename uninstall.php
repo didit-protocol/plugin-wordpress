@@ -69,8 +69,8 @@ if ( function_exists( 'as_unschedule_all_actions' ) ) {
 	as_unschedule_all_actions( 'didit_wc_verification_reminder' );
 	as_unschedule_all_actions( 'didit_aml_screen_order' );
 }
-// WP-Cron fallbacks are scheduled with the order ID as argument; clear them hook-wide.
-foreach ( [ 'didit_aml_screen_order', 'didit_wc_verification_reminder' ] as $didit_cron_hook ) {
+// Clear all scheduled retries, including events with arguments.
+foreach ( [ 'didit_aml_screen_order', 'didit_wc_check_placement', 'didit_wc_verification_reminder' ] as $didit_cron_hook ) {
 	if ( function_exists( 'wp_unschedule_hook' ) ) {
 		wp_unschedule_hook( $didit_cron_hook );
 	} else {
