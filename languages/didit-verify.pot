@@ -1455,10 +1455,6 @@ msgid "This account can manage the site. Log in with your password and link Didi
 msgstr ""
 
 #: includes/class-didit-sign-in.php:202
-msgid "The email of your Didit account is not the email of this account. Log in with your password, unlink Didit in your profile and link it again."
-msgstr ""
-
-#: includes/class-didit-sign-in.php:212
 msgid "This account is linked to another Didit identity."
 msgstr ""
 
