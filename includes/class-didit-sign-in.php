@@ -342,7 +342,8 @@ final class Didit_Verify_Sign_In
     }
     return [
       'sub' => $sub,
-      'email' => sanitize_email((string) ($session['email'] ?? '')),
+      // Exactly as Didit verified it: email_verified speaks about this address only.
+      'email' => is_string($session['email'] ?? null) ? $session['email'] : '',
       'email_verified' => true === ($session['email_verified'] ?? null),
       'flow' => $flow,
     ];
@@ -365,8 +366,29 @@ final class Didit_Verify_Sign_In
       || (function_exists('is_super_admin') && is_super_admin($user->ID));
   }
 
+  /** Whether two addresses are the same, upper and lower case aside. */
+  private static function same_email(string $a, string $b): bool
+  {
+    return '' !== $a && 0 === strcasecmp($a, $b);
+  }
+
   /**
-   * The account a Didit person signs in to.
+   * Whether WordPress reads and stores this address exactly as it is. Its clean-up
+   * removes characters it does not support, and the result is another address.
+   */
+  private static function is_exact_email(string $email): bool
+  {
+    if (!is_email($email) || !self::same_email($email, (string) sanitize_email($email))) {
+      return false;
+    }
+    // The same filter wp_insert_user() applies, which returns the value slashed.
+    $stored = apply_filters('pre_user_email', $email); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- core filter, applied as wp_insert_user() does.
+    return is_string($stored) && self::same_email($email, wp_unslash($stored));
+  }
+
+  /**
+   * The account a Didit person signs in to. $email is the address as Didit verified it,
+   * never a cleaned-up form of it.
    *
    * @return WP_User|WP_Error
    */
@@ -382,11 +404,15 @@ final class Didit_Verify_Sign_In
       $user = get_userdata($linked[0]);
       return $user ?: new WP_Error('no_account');
     }
-    if (!$email_verified || !is_email($email)) {
+    if (!$email_verified || !self::is_exact_email($email)) {
       return new WP_Error('unverified_email');
     }
     $user = get_user_by('email', $email);
     if ($user) {
+      // The database can treat different characters as equal.
+      if (!self::same_email($email, (string) $user->user_email)) {
+        return new WP_Error('unverified_email');
+      }
       if (self::can_manage_site($user)) {
         return new WP_Error('link_from_profile');
       }
