@@ -99,7 +99,7 @@ function get_users($args) {
   if (isset($args['meta_key'], $args['meta_value']) && '_didit_session_id' !== $args['meta_key']) {
     foreach ($GLOBALS['didit_test_user_meta'] as $key => $value) {
       list($id, $name) = explode('|', $key, 2);
-      if ($name === $args['meta_key'] && in_array($value, (array) $args['meta_value'], true)) {
+      if ($name === $args['meta_key'] && $value === $args['meta_value']) {
         $matches[] = (int) $id;
       }
     }
@@ -108,9 +108,6 @@ function get_users($args) {
 }
 
 function get_userdata($user_id) {
-  foreach ($GLOBALS['didit_test_wp_users'] ?? [] as $user) {
-    if ((int) $user->ID === (int) $user_id) { return $user; }
-  }
   return isset($GLOBALS['didit_test_users'][$user_id]) ? (object) ['ID' => $user_id] : false;
 }
 

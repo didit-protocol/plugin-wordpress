@@ -13,9 +13,6 @@
  * A link is bound to this site and to the issuer as well as the subject: it is stored
  * per site (LINK_META_PREFIX + blog ID) as a hash of "issuer|sub", so a subject from
  * another issuer, or a link made on another site of the network, never matches.
- * A link its owner made from the profile has its own form (owner_link_value). Any other
- * link was made by email, or by a version that did not record how, and counts only while
- * the verified address is still the account's and the account cannot manage the site.
  * Links stored by 0.4.0 pre-releases under LEGACY_META held only the subject; they no
  * longer sign anyone in and are removed on unlink.
  */
@@ -94,16 +91,10 @@ final class Didit_Verify_Sign_In
     return hash('sha256', ('' !== $issuer ? $issuer : self::issuer()) . '|' . $sub);
   }
 
-  /** The stored form of a link the owner made from their own profile. */
-  public static function owner_link_value(string $sub): string
-  {
-    return hash('sha256', 'profile|' . self::issuer() . '|' . $sub);
-  }
-
   /** Users on this site linked to this Didit identity (at most $number IDs). */
   private static function linked_users(string $sub, int $number): array
   {
-    $ids = get_users(['meta_key' => self::link_meta_key(), 'meta_value' => [self::link_value($sub), self::owner_link_value($sub)], 'meta_compare' => 'IN', 'number' => $number, 'fields' => 'ID']); // phpcs:ignore WordPress.DB.SlowDBQuery -- one lookup per sign-in.
+    $ids = get_users(['meta_key' => self::link_meta_key(), 'meta_value' => self::link_value($sub), 'number' => $number, 'fields' => 'ID']); // phpcs:ignore WordPress.DB.SlowDBQuery -- one lookup per sign-in.
     return is_array($ids) ? array_map('intval', $ids) : [];
   }
 
@@ -208,7 +199,6 @@ final class Didit_Verify_Sign_In
       'denied' => __('The Didit sign-in did not complete.', 'didit-verify'),
       'unverified_email' => __('Your Didit account has no verified email, so it cannot be matched to an account here.', 'didit-verify'),
       'link_from_profile' => __('This account can manage the site. Log in with your password and link Didit from your profile.', 'didit-verify'),
-      'link_again' => __('Your link to Didit must be made again. Log in with your password, or set one with Lost your password, then unlink Didit in your profile and link it again.', 'didit-verify'),
       'linked_elsewhere' => __('This account is linked to another Didit identity.', 'didit-verify'),
       'no_account' => __('No account here uses this email, and registration is closed.', 'didit-verify'),
       'register_first' => __('Please create your account with the registration form first.', 'didit-verify'),
@@ -352,8 +342,7 @@ final class Didit_Verify_Sign_In
     }
     return [
       'sub' => $sub,
-      // Exactly as Didit verified it: email_verified speaks about this address only.
-      'email' => is_string($session['email'] ?? null) ? $session['email'] : '',
+      'email' => sanitize_email((string) ($session['email'] ?? '')),
       'email_verified' => true === ($session['email_verified'] ?? null),
       'flow' => $flow,
     ];
@@ -376,29 +365,8 @@ final class Didit_Verify_Sign_In
       || (function_exists('is_super_admin') && is_super_admin($user->ID));
   }
 
-  /** Whether two addresses are the same, upper and lower case aside. */
-  private static function same_email(string $a, string $b): bool
-  {
-    return '' !== $a && 0 === strcasecmp($a, $b);
-  }
-
   /**
-   * Whether WordPress reads and stores this address exactly as it is. Its clean-up
-   * removes characters it does not support, and the result is another address.
-   */
-  private static function is_exact_email(string $email): bool
-  {
-    if (!is_email($email) || !self::same_email($email, (string) sanitize_email($email))) {
-      return false;
-    }
-    // The same filter wp_insert_user() applies, which returns the value slashed.
-    $stored = apply_filters('pre_user_email', $email); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- core filter, applied as wp_insert_user() does.
-    return is_string($stored) && self::same_email($email, wp_unslash($stored));
-  }
-
-  /**
-   * The account a Didit person signs in to. $email is the address as Didit verified it,
-   * never a cleaned-up form of it.
+   * The account a Didit person signs in to.
    *
    * @return WP_User|WP_Error
    */
@@ -412,26 +380,13 @@ final class Didit_Verify_Sign_In
     }
     if (1 === count($linked)) {
       $user = get_userdata($linked[0]);
-      if (!$user) {
-        return new WP_Error('no_account');
-      }
-      if (hash_equals(self::owner_link_value($sub), (string) get_user_meta($user->ID, $key, true))) {
-        return $user;
-      }
-      if (self::can_manage_site($user) || !$email_verified || !self::same_email($email, (string) $user->user_email)) {
-        return new WP_Error('link_again');
-      }
-      return $user;
+      return $user ?: new WP_Error('no_account');
     }
-    if (!$email_verified || !self::is_exact_email($email)) {
+    if (!$email_verified || !is_email($email)) {
       return new WP_Error('unverified_email');
     }
     $user = get_user_by('email', $email);
     if ($user) {
-      // The database can treat different characters as equal.
-      if (!self::same_email($email, (string) $user->user_email)) {
-        return new WP_Error('unverified_email');
-      }
       if (self::can_manage_site($user)) {
         return new WP_Error('link_from_profile');
       }
@@ -555,7 +510,7 @@ final class Didit_Verify_Sign_In
       if (get_current_user_id() !== $user_id || $others) {
         self::fail('linked_elsewhere');
       }
-      update_user_meta($user_id, self::link_meta_key(), self::owner_link_value($person['sub']));
+      update_user_meta($user_id, self::link_meta_key(), self::link_value($person['sub']));
       wp_safe_redirect(admin_url('profile.php'));
       exit;
     }

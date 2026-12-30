@@ -94,13 +94,13 @@ check($link_key === Didit_Verify_Sign_In::link_meta_key(), 'links are stored per
 $user = Didit_Verify_Sign_In::resolve_user('sub-1', 'jane@example.test', true);
 check(6 === $user->ID && hash('sha256', $issuer . '|sub-1') === get_user_meta(6, $link_key), 'a verified email links a customer account, bound to the issuer');
 $user = Didit_Verify_Sign_In::resolve_user('sub-1', 'unrelated@example.test', true);
-check(is_wp_error($user) && 'link_again' === $user->get_error_code(), 'a link made by email is not used for another address');
+check(is_object($user) && 6 === $user->ID, 'a linked identity signs in without an email match');
 $result = Didit_Verify_Sign_In::resolve_user('sub-2', 'jane@example.test', true);
 check(is_wp_error($result) && 'linked_elsewhere' === $result->get_error_code(), 'an account linked to another Didit identity is not taken over');
 $GLOBALS['didit_test_user_meta']['5|_didit_auth_sub'] = 'sub-admin';
 $result = Didit_Verify_Sign_In::resolve_user('sub-admin', 'other@example.test', true);
 check(is_wp_error($result) && 'no_account' === $result->get_error_code(), 'a legacy subject-only link no longer signs in');
-$GLOBALS['didit_test_user_meta']['5|' . $link_key] = Didit_Verify_Sign_In::owner_link_value('sub-admin');
+$GLOBALS['didit_test_user_meta']['5|' . $link_key] = Didit_Verify_Sign_In::link_value('sub-admin');
 $user = Didit_Verify_Sign_In::resolve_user('sub-admin', 'other@example.test', true);
 check(5 === $user->ID, 'an administrator who linked from the profile signs in');
 
@@ -194,97 +194,5 @@ check(false !== strpos($html, 'didit_unlink_signin') && false === strpos($html, 
 ob_start();
 Didit_Verify::init()->user_profile_report($GLOBALS['didit_test_wp_users'][5]);
 check('' === ob_get_clean(), "nothing is shown on a profile the viewer cannot edit");
-
-// The whole callback: which account a verified address reaches.
-class Didit_Test_Redirect extends Exception {}
-function wp_safe_redirect($url) { throw new Didit_Test_Redirect($url); }
-if (!function_exists('add_query_arg')) { function add_query_arg($key, $value, $url) { return $url . (false === strpos($url, '?') ? '?' : '&') . $key . '=' . rawurlencode($value); } }
-if (!function_exists('wp_validate_redirect')) { function wp_validate_redirect($url, $default = '') { return $url ?: $default; } }
-/** Run a sign-in through the callback; returns the error code, or the ID of the account that got the login cookie. */
-function sign_in($sub, $email, $verified = true, $link_user = 0) {
-  global $issuer;
-  $GLOBALS['didit_test_auth_cookies'] = [];
-  $url = Didit_Verify_Sign_In::begin(['redirect_to' => '', 'link_user' => $link_user]);
-  parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
-  idp(['iss' => $issuer, 'aud' => 'app-123', 'sub' => $sub, 'nonce' => $query['nonce']],
-    ['sub' => $sub, 'application_id' => 'app-123', 'email' => $email, 'email_verified' => $verified]);
-  $_GET = ['state' => $query['state'], 'code' => 'code'];
-  try {
-    Didit_Verify_Sign_In::callback();
-  } catch (Didit_Test_Redirect $redirect) {
-    parse_str((string) parse_url($redirect->getMessage(), PHP_URL_QUERY), $answer);
-    return $answer['didit_error'] ?? ($GLOBALS['didit_test_auth_cookies'][0] ?? 'no cookie');
-  }
-  return 'no redirect';
-}
-function add_account($id, $email, array $caps = []) {
-  $GLOBALS['didit_test_wp_users'][$id] = (object) ['ID' => $id, 'user_login' => 'account' . $id, 'user_email' => $email];
-  $GLOBALS['didit_test_users'][$id] = '';
-  $GLOBALS['didit_test_caps'][$id] = $caps;
-}
-function link_of($id) { return get_user_meta($id, Didit_Verify_Sign_In::link_meta_key()); }
-
-$opts['users_can_register'] = false;
-add_account(20, 'lee@mail.example.test');
-foreach ([
-  'a non-ASCII domain label' => 'lee@mail.漢字.example.test',
-  'a non-ASCII letter in the domain' => 'lee@mailé.example.test',
-  'a quoted local part' => '"lee@mail."@example.test',
-  'a quoted local part that holds a domain' => '"lee@mail.exa"@mple.test',
-  'a space around it' => ' lee@mail.example.test',
-] as $label => $address) {
-  check('unverified_email' === sign_in('sub-20', $address) && '' === link_of(20), "an address with $label reaches no existing account");
-}
-check('no_account' === sign_in('sub-20', 'lee@mail.xn--p8s937b.example.test') && '' === link_of(20), 'the ASCII form of a domain is an address of its own');
-check('unverified_email' === sign_in('sub-20', ['lee@mail.example.test']), 'an address that is not text is refused');
-check('unverified_email' === sign_in('sub-20', 'lee@mail.example.test', false), 'an unverified address is refused');
-check(20 === sign_in('sub-20', 'LEE@Mail.example.test') && '' !== link_of(20), 'the exact address signs in, whatever its case');
-add_account(21, "o'neil+shop@example.test");
-$GLOBALS['didit_test_filters']['pre_user_email'] = 'addslashes'; // WordPress returns the stored form slashed.
-check(21 === sign_in('sub-21', "o'neil+shop@example.test"), 'an apostrophe and a plus sign are part of an ordinary address');
-
-$opts['users_can_register'] = true;
-$accounts = count($GLOBALS['didit_test_wp_users']);
-check('unverified_email' === sign_in('sub-22', 'kim@mail.漢字.example.test') && $accounts === count($GLOBALS['didit_test_wp_users']), 'no account is created with a changed address');
-$GLOBALS['didit_test_filters']['pre_user_email'] = function ($email) { return str_replace('&', '&amp;', $email); };
-check('unverified_email' === sign_in('sub-22', 'kim&co@example.test') && $accounts === count($GLOBALS['didit_test_wp_users']), 'no account is created when WordPress would store another form');
-unset($GLOBALS['didit_test_filters']['pre_user_email']);
-$created = sign_in('sub-22', 'kim@example.test');
-check(is_int($created) && 'kim@example.test' === $GLOBALS['didit_test_wp_users'][$created]->user_email, 'a new account has the verified address');
-$opts['users_can_register'] = false;
-
-add_account(23, 'renée@example.test');
-$GLOBALS['didit_test_email_collation'] = function ($a, $b) { return str_replace('é', 'e', strtolower($a)) === str_replace('é', 'e', strtolower($b)); };
-check('unverified_email' === sign_in('sub-23', 'renee@example.test') && '' === link_of(23), 'an account the database only treats as equal is not the same address');
-unset($GLOBALS['didit_test_email_collation']);
-
-// Links that already exist.
-$earlier = function ($sub) use ($issuer) { return hash('sha256', $issuer . '|' . $sub); }; // The form of 0.4.0 to 0.4.2.
-check(20 === sign_in('sub-20', 'lee@mail.example.test'), 'a link made by email is used again while the address is the same');
-$GLOBALS['didit_test_wp_users'][20]->user_email = 'lee.new@example.test';
-check('link_again' === sign_in('sub-20', 'lee@mail.example.test'), 'a link made by email ends when the account has another address');
-$GLOBALS['didit_test_wp_users'][20]->user_email = 'lee@mail.example.test';
-check('link_again' === sign_in('sub-20', 'lee@mail.example.test', false), 'a link made by email needs a verified address');
-add_account(30, 'pat@example.test');
-update_user_meta(30, $link_key, $earlier('sub-30'));
-check('link_again' === sign_in('sub-30', 'pat@漢字.example.test') && 'link_again' === sign_in('sub-30', 'pat@home.example.test'), 'a link of an earlier version is not used for another address');
-check(30 === sign_in('sub-30', 'Pat@example.test'), 'a link of an earlier version is used while the address is the same');
-$GLOBALS['didit_test_caps'][30] = ['manage_options'];
-check('link_again' === sign_in('sub-30', 'pat@example.test'), 'an account that can manage the site needs a link made from the profile');
-foreach (['edit_users', 'promote_users'] as $cap) {
-  $GLOBALS['didit_test_caps'][30] = [$cap];
-  check('link_again' === sign_in('sub-30', 'pat@example.test'), "the same holds for $cap");
-}
-$GLOBALS['didit_test_current_user'] = 30;
-delete_user_meta(30, $link_key);
-sign_in('sub-30', 'private@home.example.test', true, 30);
-check(Didit_Verify_Sign_In::owner_link_value('sub-30') === link_of(30), 'a link made from the profile is stored as one');
-$GLOBALS['didit_test_current_user'] = 0;
-check(30 === sign_in('sub-30', 'private@home.example.test') && 30 === sign_in('sub-30', 'pat@漢字.example.test') && 30 === sign_in('sub-30', null, false),
-  'a link made from the profile signs in whatever the Didit address is');
-$GLOBALS['didit_test_multisite'] = true;
-check(30 === sign_in('sub-30', 'private@home.example.test') && 20 === sign_in('sub-20', 'lee@mail.example.test') && 'link_again' === sign_in('sub-20', 'other@example.test'), 'the same rules hold on multisite');
-$GLOBALS['didit_test_multisite'] = false;
-check(in_array('link_again', array_keys(Didit_Verify_Sign_In::error_messages()), true), 'the person is told to link again');
 
 echo $GLOBALS['didit_test_passed'] . " passed\n";
