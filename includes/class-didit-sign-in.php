@@ -208,7 +208,7 @@ final class Didit_Verify_Sign_In
       'denied' => __('The Didit sign-in did not complete.', 'didit-verify'),
       'unverified_email' => __('Your Didit account has no verified email, so it cannot be matched to an account here.', 'didit-verify'),
       'link_from_profile' => __('This account can manage the site. Log in with your password and link Didit from your profile.', 'didit-verify'),
-      'link_again' => __('Your link to Didit must be made again. Log in with your password, unlink Didit in your profile and link it again.', 'didit-verify'),
+      'link_again' => __('Your link to Didit must be made again. Log in with your password, or set one with Lost your password, then unlink Didit in your profile and link it again.', 'didit-verify'),
       'linked_elsewhere' => __('This account is linked to another Didit identity.', 'didit-verify'),
       'no_account' => __('No account here uses this email, and registration is closed.', 'didit-verify'),
       'register_first' => __('Please create your account with the registration form first.', 'didit-verify'),

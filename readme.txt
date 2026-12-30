@@ -148,7 +148,7 @@ When the camera cannot start inside a frame, for example the liveness step on so
 = 0.4.3 =
 * Security update for Sign in with Didit, please update now.
 * Administrators, shop managers and everyone else who can manage the site: if you sign in with Didit, link it again once. Log in with your password, open your profile, choose Unlink under Sign in with Didit, then Link my Didit identity. Password login works as before.
-* Other people sign in as before while their Didit account and their account on your site have the same email. If the login page asks someone to link again, they follow the same steps.
+* Other people sign in as before while their Didit account and their account on your site have the same email. If the login page asks someone to link again, they follow the same steps, or use the same email in both accounts. Anyone without a password sets one first with Lost your password.
 
 = 0.4.2 =
 * Fixed: WooCommerce Block Checkout verification is now enforced inside WooCommerce's Store API checkout handler instead of matching raw request paths, covering all route forms, method overrides, and Store API batch requests.

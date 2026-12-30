@@ -101,7 +101,7 @@ msgstr ""
 
 #: didit-verify.php:188
 #: includes/class-didit-sign-in.php:162
-#: includes/class-didit-sign-in.php:162
+#: includes/class-didit-sign-in.php:172
 msgid "Sign in with Didit"
 msgstr ""
 
@@ -1455,7 +1455,7 @@ msgid "This account can manage the site. Log in with your password and link Didi
 msgstr ""
 
 #: includes/class-didit-sign-in.php:211
-msgid "Your link to Didit must be made again. Log in with your password, unlink Didit in your profile and link it again."
+msgid "Your link to Didit must be made again. Log in with your password, or set one with Lost your password, then unlink Didit in your profile and link it again."
 msgstr ""
 
 #: includes/class-didit-sign-in.php:212
