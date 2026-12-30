@@ -147,7 +147,7 @@ When the camera cannot start inside a frame, for example the liveness step on so
 
 = 0.4.3 =
 * Security update for Sign in with Didit, please update now.
-* Administrators, shop managers and everyone else who can manage the site must link Didit again: log in with your password, open your profile, choose Unlink under Sign in with Didit, then Link my Didit identity. Password login works as before.
+* Administrators, shop managers and everyone else who can manage the site: if you sign in with Didit, link it again once. Log in with your password, open your profile, choose Unlink under Sign in with Didit, then Link my Didit identity. Password login works as before.
 * Other people sign in as before while their Didit account and their account on your site have the same email. If the login page asks someone to link again, they follow the same steps.
 
 = 0.4.2 =
@@ -262,7 +262,7 @@ When the camera cannot start inside a frame, for example the liveness step on so
 == Upgrade Notice ==
 
 = 0.4.3 =
-Security update for Sign in with Didit, please update now. Administrators and shop managers then log in with their password and link Didit again from their profile.
+Security update for Sign in with Didit, please update now. Administrators and shop managers who sign in with Didit then log in with their password and link it again from their profile.
 
 = 0.4.0 =
 Choose a Didit workflow per placement, see every check's result on orders and profiles, and add optional AML screening, phone and email codes and Sign in with Didit.
