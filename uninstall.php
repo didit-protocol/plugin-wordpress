@@ -70,7 +70,7 @@ if ( function_exists( 'as_unschedule_all_actions' ) ) {
 	as_unschedule_all_actions( 'didit_aml_screen_order' );
 }
 // Clear all scheduled retries, including events with arguments.
-foreach ( [ 'didit_aml_screen_order', 'didit_wc_check_placement', 'didit_wc_verification_reminder' ] as $didit_cron_hook ) {
+foreach ( [ 'didit_aml_screen_order', 'didit_wc_check_placement', 'didit_wc_verification_reminder', 'didit_bind_registration', 'didit_reconcile_session' ] as $didit_cron_hook ) {
 	if ( function_exists( 'wp_unschedule_hook' ) ) {
 		wp_unschedule_hook( $didit_cron_hook );
 	} else {
@@ -107,6 +107,7 @@ $didit_user_meta_keys = [
 	'_didit_auth_sub',
 	'_didit_workflow_sessions',
 	'_didit_placement_sessions',
+	'_didit_registration_waiting',
 ];
 // Sign-in links are stored per site and issuer under keys starting with _didit_auth_link_.
 $didit_user_meta_keys = array_merge( $didit_user_meta_keys, (array) $wpdb->get_col( $wpdb->prepare(

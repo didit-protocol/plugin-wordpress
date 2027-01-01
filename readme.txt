@@ -4,7 +4,7 @@ Tags: kyc, identity verification, age verification, woocommerce, aml
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.4.2
+Stable tag: 0.4.3
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -144,6 +144,11 @@ When the camera cannot start inside a frame, for example the liveness step on so
 6. Sign in with Didit on the WordPress login page.
 
 == Changelog ==
+
+= 0.4.3 =
+* Improved: the WooCommerce order-pay page follows your checkout verification, after-purchase and AML screening settings for draft orders. A shopper who verified in the same browser can use that verification for the order.
+* Improved: the newest verification decision is kept when several updates arrive close together, also while an order or an account is being created.
+* Improved: when a decision cannot be recorded at once, the shopper can check again and the webhook is retried.
 
 = 0.4.2 =
 * Fixed: WooCommerce Block Checkout verification is now enforced inside WooCommerce's Store API checkout handler instead of matching raw request paths, covering all route forms, method overrides, and Store API batch requests.
