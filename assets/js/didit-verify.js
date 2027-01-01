@@ -185,6 +185,10 @@
         setPending(btn, null);
         setPlacementSession(btn, data.sessionId);
         feedback(btn, i18n.approved || 'Identity verified. You can continue.', false);
+        // The order-pay page opens the payment form of the same order.
+        if (btn.dataset.continue) {
+          window.setTimeout(function () { window.location.assign(btn.dataset.continue); }, 1200);
+        }
         // Gated pages show what the approval unlocked.
         if (["product_gate", "my_account", "business"].indexOf(btn.dataset.placement || "") !== -1) {
           window.setTimeout(function () { window.location.reload(); }, 1200);
@@ -342,6 +346,9 @@
           return r.json();
         })
         .then(function (data) {
+          if (data.status === "Approved") {
+            return confirmResult({ type: "completed", session: { sessionId: data.sessionId } }, btn);
+          }
           if (!data.url) throw new Error(i18n.noUrl || "No verification URL returned");
           startSdk(data.url, btn, data.sessionId);
         })

@@ -933,7 +933,7 @@ final class Didit_Verify
       return new WP_Error('rest_forbidden', __('Invalid security token.', 'didit-verify'), ['status' => 403]);
     }
 
-    if ($this->validate_order_context($request->get_json_params())) {
+    if ($this->validate_order_context($request->get_json_params()) || $this->pay_page_order($request->get_json_params())) {
       return true;
     }
 
@@ -978,6 +978,31 @@ final class Didit_Verify
       return null;
     }
     return $order;
+  }
+
+  /**
+   * The draft order whose order-pay page sent the request, while it waits for verification.
+   * The session itself stays a checkout session of this browser: paying records it on the order.
+   */
+  private function pay_page_order($input)
+  {
+    if (!is_array($input) || !class_exists('WooCommerce') || 'checkout' !== $this->wc_mode()) {
+      return null;
+    }
+    $order_id = absint($input['order_id'] ?? 0);
+    $order_key = sanitize_text_field($input['order_key'] ?? '');
+    $order = $order_id && '' !== $order_key ? wc_get_order($order_id) : null;
+    return $order && hash_equals($order->get_order_key(), $order_key) && $this->can_verify_to_pay($order) ? $order : null;
+  }
+
+  /** Whether verifying lets this visitor pay the order on the order-pay page. */
+  private function can_verify_to_pay($order): bool
+  {
+    // WooCommerce takes no payment for draft orders on that page since 11.3.1.
+    return $order->has_status('checkout-draft')
+      && (!defined('WC_VERSION') || version_compare(WC_VERSION, '11.3.1', '<'))
+      && current_user_can('pay_for_order', $order->get_id())
+      && $this->wc_block_requires_verification($order);
   }
 
   /**
@@ -1104,6 +1129,13 @@ final class Didit_Verify
     }
     $workflow_id = Didit_Verify_Workflows::workflow_for($placement);
 
+    // Approved since the order-pay page was shown: nothing to verify again.
+    $pay_order = 'checkout' === $placement && !$order ? $this->pay_page_order($input) : null;
+    $approved = $pay_order ? $this->approved_checkout_session('', $pay_order) : '';
+    if ('' !== $approved) {
+      return rest_ensure_response(['sessionId' => $approved, 'status' => 'Approved']);
+    }
+
     // Continuing the session this browser or order already has costs nothing, so a retry
     // must not spend the visitor's creation budget or leave a duplicate session behind.
     $resume = $this->resumable_session($order, $workflow_id, $placement);
@@ -1158,22 +1190,23 @@ final class Didit_Verify
       $body['expected_details'] = $this->sanitize_expected_details($input['expected_details']);
     }
 
-    if ($order && get_option('didit_wc_send_billing', true)) {
+    $billing = $order ?: $pay_order;
+    if ($billing && get_option('didit_wc_send_billing', true)) {
       $contact = array_filter([
-        'email' => sanitize_email($order->get_billing_email()),
-        'phone' => sanitize_text_field($order->get_billing_phone()),
+        'email' => sanitize_email($billing->get_billing_email()),
+        'phone' => sanitize_text_field($billing->get_billing_phone()),
       ]);
       $address = implode(', ', array_filter([
-        $order->get_billing_address_1(),
-        $order->get_billing_address_2(),
-        $order->get_billing_city(),
-        $order->get_billing_state(),
-        $order->get_billing_postcode(),
+        $billing->get_billing_address_1(),
+        $billing->get_billing_address_2(),
+        $billing->get_billing_city(),
+        $billing->get_billing_state(),
+        $billing->get_billing_postcode(),
       ]));
       $expected = array_filter([
-        'first_name' => sanitize_text_field($order->get_billing_first_name()),
-        'last_name' => sanitize_text_field($order->get_billing_last_name()),
-        'country' => sanitize_text_field($order->get_billing_country()),
+        'first_name' => sanitize_text_field($billing->get_billing_first_name()),
+        'last_name' => sanitize_text_field($billing->get_billing_last_name()),
+        'country' => sanitize_text_field($billing->get_billing_country()),
         'address' => sanitize_text_field($address),
       ]);
       if ($contact) {
@@ -1386,12 +1419,13 @@ final class Didit_Verify
    * The approved checkout session for an order being placed: the one the checkout
    * posted, else the one this browser started last (the checkout's field and block data
    * are empty after a second hosted redirect reloaded the page). '' when neither is.
+   * With $order, a session an unfinished attempt already gave to that order counts too.
    */
-  private function approved_checkout_session($posted): string
+  private function approved_checkout_session($posted, $order = null): string
   {
     $posted = is_string($posted) ? sanitize_text_field($posted) : '';
     foreach (array_unique(array_filter([$posted, $this->visitor_checkout_session()])) as $session_id) {
-      if ($this->checkout_session_is_approved($session_id)) {
+      if ($this->checkout_session_is_approved($session_id, $order)) {
         return $session_id;
       }
     }
@@ -1417,13 +1451,13 @@ final class Didit_Verify
    * the checkout workflow, so a reloaded checkout shows it as done. Reads only what is
    * stored; placing the order still confirms it with Didit.
    */
-  public function visitor_checkout_approval(): string
+  public function visitor_checkout_approval($order = null): string
   {
     $session_id = $this->visitor_checkout_session();
     $record = '' !== $session_id ? $this->stored_session($session_id) : false;
     $workflow_id = Didit_Verify_Workflows::workflow_for('checkout');
-    if (!is_array($record) || '' === $workflow_id || !$this->session_belongs_to_request($record)
-      || !empty($record['consumed_order_id']) || $this->record_workflow($record) !== $workflow_id
+    if (!is_array($record) || '' === $workflow_id || !$this->session_is_free($record, $order)
+      || $this->record_workflow($record) !== $workflow_id
       || 'checkout' !== (string) ($record['placement'] ?? '')
       || 'Approved' !== $this->grant_status($record, $this->normalize_status($record['status'] ?? ''), 'checkout')) {
       return '';
@@ -1538,6 +1572,25 @@ final class Didit_Verify
       && hash_equals($record['owner'], $this->verification_owner());
   }
 
+  /**
+   * Whether this visitor's session can still be used for an order: it was not used yet, or
+   * it was given to this same $order by an attempt that ended before the order was saved.
+   */
+  private function session_is_free($record, $order = null): bool
+  {
+    if ($this->session_given_to($record, $order)) {
+      $record['order_id'] = $record['consumed_order_id'] = 0;
+    }
+    return $this->session_belongs_to_request($record) && empty($record['consumed_order_id']);
+  }
+
+  private function session_given_to($record, $order): bool
+  {
+    return is_array($record) && $order && $order->get_id()
+      && (int) ($record['order_id'] ?? 0) === (int) $order->get_id()
+      && (int) ($record['consumed_order_id'] ?? 0) === (int) $order->get_id();
+  }
+
   public function normalize_status($status): string
   {
     if (!is_string($status)) {
@@ -1614,24 +1667,23 @@ final class Didit_Verify
    * it before calling Didit: only the request that changes the status fires the hooks.
    *
    * @param array|null $report Didit_Verify_Report summary of the decision, when fetched.
-   * @return bool false when the session stayed locked and nothing was recorded.
+   * @return bool false when the session or its order still needs an update.
    */
   public function apply_confirmed_status($session_id, array $record, string $status, int $timestamp, $report = null): bool
   {
     return (bool) Didit_Verify_Lock::with($this->session_lock($session_id), function () use ($session_id, $record, $status, $timestamp, $report) {
-      $this->apply_status_locked((string) $session_id, $record, $status, $timestamp, $report);
-      return true;
+      return $this->apply_status_locked((string) $session_id, $record, $status, $timestamp, $report);
     }, false);
   }
 
-  private function apply_status_locked(string $session_id, array $record, string $status, int $timestamp, $report)
+  private function apply_status_locked(string $session_id, array $record, string $status, int $timestamp, $report): bool
   {
     // Read from the database, not from the copy this request may have cached before the
     // lock: otherwise two requests both see the old status and both fire completion.
     $stored = $this->fresh_session($session_id);
     if (!is_array($stored)) {
       // Erased while the decision was being read: nothing is written back.
-      return;
+      return true;
     }
     // Facts the caller just read from the decision join the stored record.
     foreach (['workflow_id', 'session_kind', 'workflow_lookup_at'] as $fact) {
@@ -1642,7 +1694,7 @@ final class Didit_Verify
     $record = $stored;
     $previous = (int) ($record['event_timestamp'] ?? 0);
     if ($timestamp < $previous) {
-      return;
+      return true;
     }
     // Completion hooks fire when the decision moves into a final status, not when a
     // replayed delivery or a later data.updated refresh repeats the same decision.
@@ -1696,11 +1748,12 @@ final class Didit_Verify
     if (!empty($record['owner']) && is_string($record['owner'])) {
       $this->update_visitor_approval($record['owner'], $this->record_workflow($record), $session_id, $grant_status);
     }
+    $order_written = true;
     if (!empty($record['order_id']) && function_exists('wc_get_order')) {
       // Under the order's lock and against the order as stored now: an order whose Didit
       // data was erased no longer names this session and gets nothing back.
       $order_id = (int) $record['order_id'];
-      Didit_Verify_Lock::with(Didit_Verify_Actions::order_lock($order_id), function () use ($order_id, $session_id, $report, $grant_status) {
+      $order_written = Didit_Verify_Lock::with(Didit_Verify_Actions::order_lock($order_id), function () use ($order_id, $session_id, $report, $grant_status) {
         $order = Didit_Verify_Actions::fresh_order($order_id);
         if ($order && (string) $order->get_meta('_didit_session_id') === $session_id) {
           if (is_array($report)) {
@@ -1708,12 +1761,18 @@ final class Didit_Verify
             $order->save();
           }
           $this->wc_apply_verification_to_order($order, $grant_status, 'verified-server');
+          // WooCommerce reports no failed save, so the order is read back.
+          $saved = Didit_Verify_Actions::fresh_order($order_id);
+          return $saved && (string) $saved->get_meta('_didit_session_id') === $session_id
+            && $grant_status === $this->confirmed_order_status($saved);
         }
-      }, null, 200);
+        return true;
+      }, false, 200);
     }
     if ($transition && in_array($grant_status, ['Approved', 'Declined'], true)) {
       do_action('didit_verification_completed', $user_id, $session_id, $grant_status);
     }
+    return $order_written;
   }
 
   /** The user's latest session of each workflow, so each gate reads the status of its own workflow. */
@@ -1899,33 +1958,59 @@ final class Didit_Verify
     return rest_ensure_response(['saved' => true, 'status' => $status, 'sessionId' => $session_id]);
   }
 
-  private function checkout_session_is_approved($session_id): bool
+  private function checkout_session_is_approved($session_id, $order = null): bool
   {
     $record = $this->stored_session($session_id);
     $workflow_id = Didit_Verify_Workflows::workflow_for('checkout');
-    if ('' === $workflow_id || !$this->session_belongs_to_request($record) || !empty($record['consumed_order_id'])
+    if ('' === $workflow_id || !$this->session_is_free($record, $order)
       || $this->session_workflow((string) $session_id, $record) !== $workflow_id) {
       return false;
     }
-    return 'Approved' === $this->confirm_session($session_id) && $this->record_kind_matches($this->stored_session($session_id), 'checkout');
+    $bound = $this->session_given_to($record, $order) ? $order : null;
+    return 'Approved' === $this->confirm_session($session_id, $bound)
+      && $this->record_kind_matches($this->stored_session($session_id), 'checkout');
   }
 
-  private function attach_checkout_session($order, $session_id)
+  /**
+   * Use a session for one order. The session is read, judged and written under its lock,
+   * together with the order: a later status arrives either before, and is judged here, or
+   * after, and finds the order to update. Locks are always taken session first, then order.
+   * An attempt that ended between the two writes is finished by the next one for that order.
+   *
+   * @return bool Whether the stored order now carries the approval.
+   */
+  private function attach_checkout_session($order, $session_id): bool
   {
-    $record = $this->stored_session($session_id);
-    if (!$this->session_belongs_to_request($record) || 'Approved' !== $record['status'] || !empty($record['consumed_order_id'])) {
-      return;
-    }
-    $record['consumed_order_id'] = $order->get_id();
-    $record['order_id'] = $order->get_id();
-    $this->store_session($session_id, $record);
-    $order->update_meta_data('_didit_session_id', $session_id);
-    $order->update_meta_data('_didit_status', 'Approved');
-    $order->update_meta_data('_didit_confirmed_session_id', $session_id);
-    if (!empty($record['report']) && is_array($record['report'])) {
-      $order->update_meta_data(Didit_Verify_Report::META, $record['report']);
-    }
-    $order->save();
+    return (bool) Didit_Verify_Lock::with($this->session_lock($session_id), function () use ($order, $session_id) {
+      $record = $this->fresh_session($session_id);
+      if (!$this->session_is_free($record, $order) || 'Approved' !== $this->normalize_status($record['status'] ?? '')) {
+        return false;
+      }
+      $record['consumed_order_id'] = $order->get_id();
+      $record['order_id'] = $order->get_id();
+      $this->store_session($session_id, $record);
+      if (!$this->session_given_to($this->fresh_session($session_id), $order)) {
+        return false;
+      }
+      $order->update_meta_data('_didit_session_id', $session_id);
+      $order->update_meta_data('_didit_status', 'Approved');
+      $order->update_meta_data('_didit_confirmed_session_id', $session_id);
+      if (!empty($record['report']) && is_array($record['report'])) {
+        $order->update_meta_data(Didit_Verify_Report::META, $record['report']);
+      }
+      $order->save();
+      return $this->stored_order_is_approved($order->get_id(), $session_id);
+    }, false, 200);
+  }
+
+  /** Whether this approval has been saved on both the session and the order. */
+  private function stored_order_is_approved($order_id, string $session_id): bool
+  {
+    $order = Didit_Verify_Actions::fresh_order($order_id);
+    $record = $this->fresh_session($session_id);
+    return $order && $this->session_given_to($record, $order) && 'Approved' === ($record['status'] ?? '')
+      && 'Approved' === $this->confirmed_order_status($order)
+      && $session_id === (string) $order->get_meta('_didit_session_id');
   }
 
   /**
@@ -2859,10 +2944,17 @@ final class Didit_Verify
       add_action($hook, [$this, 'wc_checkout_field']);
       add_action('woocommerce_checkout_process', [$this, 'wc_validate_checkout']);
       add_action('woocommerce_checkout_update_order_meta', [$this, 'wc_save_order_meta']);
+      add_action('woocommerce_new_order', [$this, 'wc_note_new_order']);
+      add_action('woocommerce_resume_order', [$this, 'wc_note_resumed_order']);
 
       add_filter('render_block_woocommerce/checkout-actions-block', [$this, 'wc_block_checkout_field']);
       add_action('woocommerce_store_api_checkout_update_order_from_request', [$this, 'wc_block_validate_checkout'], 10, 2);
       add_action('woocommerce_store_api_checkout_order_processed', [$this, 'wc_block_save_order_meta']);
+    }
+
+    if ('off' !== $this->wc_mode()) {
+      add_action('woocommerce_before_pay_action', [$this, 'wc_validate_order_pay']);
+      add_action('before_woocommerce_pay', [$this, 'wc_guard_order_pay_page'], 5);
     }
 
     if ('after_purchase' === $this->wc_mode()) {
@@ -2873,6 +2965,8 @@ final class Didit_Verify
       add_action('woocommerce_checkout_order_processed', [$this, 'wc_mark_order_pending_verification'], 10, 1);
       add_action('woocommerce_store_api_checkout_order_processed', [$this, 'wc_mark_order_pending_verification'], 10, 1);
       add_action('woocommerce_order_status_changed', [$this, 'wc_maybe_hold_order'], 20, 4);
+      add_action('woocommerce_order_status_changed', [$this, 'wc_remind_when_placed'], 22, 4);
+      add_action(Didit_Verify_Actions::PLACEMENT_HOOK, [$this, 'wc_remind_when_placed']);
       add_action('woocommerce_email_order_details', [$this, 'wc_email_verification_link'], 5, 4);
     }
   }
@@ -2965,7 +3059,11 @@ final class Didit_Verify
       return;
     }
     $posted = isset($_POST['didit_session_id']) ? sanitize_text_field(wp_unslash($_POST['didit_session_id'])) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the checkout nonce; the value is checked against this browser's session.
-    $this->checkout_session = $this->approved_checkout_session($posted);
+    // WooCommerce may resume this order. Attachment still checks the actual order ID.
+    $session = function_exists('WC') ? (WC()->session ?? null) : null;
+    $awaiting = $session ? (int) $session->get('order_awaiting_payment') : 0;
+    $retry = $awaiting ? wc_get_order($awaiting) : null;
+    $this->checkout_session = $this->approved_checkout_session($posted, $retry && $retry->has_status(['pending', 'failed']) ? $retry : null);
 
     if ('' === $this->checkout_session) {
       wc_add_notice(
@@ -2975,15 +3073,38 @@ final class Didit_Verify
     }
   }
 
+  /** Orders created in this request, and those of an earlier one it continues. */
+  private $new_orders = [];
+  private $resumed_orders = [];
+
+  public function wc_note_new_order($order_id)
+  {
+    $this->new_orders[(int) $order_id] = true;
+  }
+
+  public function wc_note_resumed_order($order_id)
+  {
+    $this->resumed_orders[(int) $order_id] = true;
+  }
+
   public function wc_save_order_meta($order_id)
   {
-    $session_id = $this->checkout_session;
+    $validated = $this->checkout_session;
     $this->checkout_session = '';
     // phpcs:ignore WordPress.Security.NonceVerification.Missing
-    $session_id = $session_id ?: $this->checkout_session_for_request(sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? '')));
+    $session_id = $validated ?: $this->checkout_session_for_request(sanitize_text_field(wp_unslash($_POST['didit_session_id'] ?? '')));
     $order = wc_get_order($order_id);
-    if ($order && $session_id) {
-      $this->attach_checkout_session($order, $session_id);
+    if ($session_id && (!$order || !$this->attach_checkout_session($order, $session_id)) && $validated
+      && !$this->stored_order_is_approved($order_id, $session_id)) {
+      // An order this request created becomes a draft, which the order-pay page checks and
+      // WooCommerce removes later. An order that existed before keeps its status.
+      $order = Didit_Verify_Actions::fresh_order($order_id);
+      if ($order && $order->has_status('pending') && isset($this->new_orders[(int) $order_id]) && !isset($this->resumed_orders[(int) $order_id])) {
+        $order->set_status('checkout-draft');
+        $order->save();
+      }
+      // WooCommerce shows the message at checkout and takes no payment.
+      throw new \Exception(__('Please complete identity verification before placing your order.', 'didit-verify')); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- WooCommerce escapes notices.
     }
   }
 
@@ -3212,7 +3333,7 @@ final class Didit_Verify
     $removed = false;
     $keys = ['_didit_session_id', '_didit_session_url', '_didit_status', '_didit_confirmed_session_id', '_didit_verified_at', Didit_Verify_Report::META,
       '_didit_aml', '_didit_aml_requested', '_didit_aml_runs', '_didit_aml_request_ids', '_didit_hold_reasons', Didit_Verify_Actions::hold_key('identity'), Didit_Verify_Actions::hold_key('aml'),
-      '_didit_held', '_didit_held_from', '_didit_hold_released', '_didit_reminder_count'];
+      '_didit_held', '_didit_held_from', '_didit_hold_released', '_didit_reminder', '_didit_reminder_count'];
     foreach (['phone', 'email'] as $channel) {
       foreach (['status', 'verified_hash', 'sent_hash', 'request_ids', 'in_flight'] as $suffix) {
         $keys[] = '_didit_' . $channel . '_' . $suffix;
@@ -3487,8 +3608,23 @@ final class Didit_Verify
     if (get_option('didit_wc_hold', false)) {
       Didit_Verify_Actions::add_hold_reason($order, 'identity');
     }
+    // A draft can still be refused by WooCommerce or the gateway: its reminder waits.
+    $draft = $order->has_status('checkout-draft');
+    if ($draft) {
+      $order->update_meta_data('_didit_reminder', Didit_Verify_Actions::WAITS);
+    }
     $order->save();
-    $this->wc_schedule_reminder($order->get_id());
+    if (!$draft) {
+      $this->wc_schedule_reminder($order->get_id());
+    }
+  }
+
+  /** A draft order was placed: the reminder it waited for is scheduled, once. */
+  public function wc_remind_when_placed($order_id, $from = '', $to = '', $order = null)
+  {
+    if (Didit_Verify_Actions::claim_when_placed((int) $order_id, (string) $to, '_didit_reminder')) {
+      $this->wc_schedule_reminder((int) $order_id);
+    }
   }
 
   /**
@@ -3578,7 +3714,7 @@ final class Didit_Verify
       !$order || 'after_purchase' !== $this->wc_mode() || !get_option('didit_wc_reminders', false)
       || !$order->get_meta('_didit_requires_verification')
       || in_array($this->confirmed_order_status($order), ['Approved', 'Declined', 'In Review'], true)
-      || in_array($order->get_status(), ['cancelled', 'refunded', 'failed'], true)
+      || in_array($order->get_status(), ['checkout-draft', 'cancelled', 'refunded', 'failed'], true)
     ) {
       return;
     }
@@ -3659,7 +3795,12 @@ final class Didit_Verify
       return false;
     }
     if (is_object($order) && method_exists($order, 'get_meta') && 'Approved' === $this->confirmed_order_status($order)) {
-      return false;
+      // A delivery can be waiting for the order save to finish.
+      $record = $this->fresh_session((string) $order->get_meta('_didit_session_id'));
+      if (!is_array($record) || (int) ($record['order_id'] ?? 0) !== (int) $order->get_id()
+        || 'Approved' === ($record['status'] ?? '')) {
+        return false;
+      }
     }
     if (is_object($order) && method_exists($order, 'get_items')) {
       $items = $order->get_items();
@@ -3705,13 +3846,121 @@ final class Didit_Verify
     }
 
     $submitted = is_array($extensions) ? ($extensions['didit-verify']['sessionId'] ?? '') : '';
-    $session_id = $this->approved_checkout_session($submitted);
+    $session_id = $this->approved_checkout_session($submitted, $order);
 
     if ('' === $session_id) {
       $this->wc_block_throw_verification_required();
     }
 
     $this->block_session_id = sanitize_text_field($session_id);
+  }
+
+  /**
+   * The order-pay page runs none of the checkout hooks, so a draft order goes through them
+   * here. An error notice stops the payment. Orders in any other status are left alone:
+   * they passed checkout or were created by the shop.
+   */
+  public function wc_validate_order_pay($order)
+  {
+    if (!$order->has_status('checkout-draft')) {
+      return;
+    }
+    if ('after_purchase' === $this->wc_mode()) {
+      $this->wc_mark_order_pending_verification($order);
+      return;
+    }
+    if (!$this->wc_block_requires_verification($order)) {
+      return;
+    }
+    // A shopper who already verified in this browser is not asked again.
+    $session_id = $this->approved_checkout_session('', $order);
+    if ('' === $session_id || !$this->attach_checkout_session($order, $session_id)) {
+      wc_add_notice(
+        __('Please complete identity verification before placing your order.', 'didit-verify'),
+        'error'
+      );
+    }
+  }
+
+  /** The draft order this order-pay page asks to verify, once WooCommerce refused to show its payment. */
+  private $unverified_pay_order = null;
+
+  /** While WooCommerce renders the order-pay page, a draft order is payable once it is verified. */
+  public function wc_guard_order_pay_page()
+  {
+    add_filter('woocommerce_order_needs_payment', [$this, 'wc_draft_needs_payment'], 10, 2);
+    add_filter('woocommerce_add_error', [$this, 'wc_order_pay_message']);
+    add_action('after_woocommerce_pay', [$this, 'wc_order_pay_box'], 5);
+  }
+
+  /** What to do instead of WooCommerce's "cannot be paid for", for an order that verifying makes payable. */
+  public function wc_order_pay_message($message)
+  {
+    return $this->unverified_pay_order
+      ? __('Please complete identity verification before placing your order.', 'didit-verify')
+      : $message;
+  }
+
+  /** The verification button under that message. Once approved it opens the order's payment form. */
+  public function wc_order_pay_box()
+  {
+    $order = $this->unverified_pay_order;
+    $this->unverified_pay_order = null;
+    if (!$order) {
+      return;
+    }
+    $this->enqueue_sdk_assets();
+    $is_embedded = ('embedded' === get_option('didit_display_mode', 'modal'));
+    $attrs = $this->button_attributes($is_embedded) . sprintf(
+      ' data-order-id="%d" data-order-key="%s" data-continue="%s"',
+      absint($order->get_id()),
+      esc_attr($order->get_order_key()),
+      esc_url($order->get_checkout_payment_url())
+    );
+    ?>
+    <div id="didit-wc-verify" class="didit-verify-wrap didit-wc-verification">
+      <h3 style="margin-top:0;"><?php echo esc_html($this->wc_box_title()); ?></h3>
+      <p class="didit-verification-description"><?php echo esc_html($this->wc_checkout_text()); ?></p>
+      <?php echo $this->checkout_button($this->btn_text(), $this->btn_success_text(), $attrs, ''); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in checkout_button(). ?>
+      <?php if ($is_embedded): ?>
+        <div class="didit-embed-container" id="didit-wc-embed"></div>
+      <?php endif; ?>
+    </div>
+    <?php
+  }
+
+  /** This browser's checkout approval, after asking Didit once about a session still open here. */
+  private function refreshed_checkout_approval($order): string
+  {
+    static $asked = [];
+    $session_id = $this->visitor_checkout_session();
+    $record = '' !== $session_id ? $this->stored_session($session_id) : false;
+    if (is_array($record) && $this->status_is_open((string) ($record['status'] ?? '')) && empty($asked[$session_id])) {
+      // The stored status moves with a webhook or the browser's return, and both can be lost.
+      $asked[$session_id] = true;
+      $this->approved_checkout_session('', $order);
+    }
+    return $this->visitor_checkout_approval($order);
+  }
+
+  /** WooCommerce shows neither the payment form nor the gateway's receipt page when this is false. */
+  public function wc_draft_needs_payment($needs_payment, $order)
+  {
+    if (!$needs_payment || !$order->has_status('checkout-draft')) {
+      return $needs_payment;
+    }
+    // The form posts to wc_validate_order_pay(), the receipt page to the gateway.
+    $is_form = isset($_GET['pay_for_order']); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- selects the page WooCommerce renders.
+    if ('after_purchase' === $this->wc_mode()) {
+      return $is_form || $order->get_meta('_didit_requires_verification') || !$this->wc_order_requires_verification($order);
+    }
+    if (!$this->wc_block_requires_verification($order) || ($is_form && '' !== $this->refreshed_checkout_approval($order))) {
+      return true;
+    }
+    if ((int) $order->get_id() === absint($GLOBALS['wp']->query_vars['order-pay'] ?? 0) && $this->can_verify_to_pay($order)) {
+      $this->unverified_pay_order = $order;
+    }
+    return false;
   }
 
   public function wc_block_save_order_meta($order)
@@ -3724,7 +3973,9 @@ final class Didit_Verify
       }
       return;
     }
-    $this->attach_checkout_session($order, $session_id);
+    if (!$this->attach_checkout_session($order, $session_id) && !$this->stored_order_is_approved($order->get_id(), $session_id)) {
+      $this->wc_block_throw_verification_required();
+    }
   }
 }
 

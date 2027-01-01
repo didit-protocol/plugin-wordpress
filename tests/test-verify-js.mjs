@@ -243,5 +243,19 @@ for (const blocks of [false, true]) {
   check(second.regField() === S2 && second.checkoutBtn.classList.contains('didit-verified'), kind + ' checkout, second return: registration is confirmed and checkout stays verified');
 }
 
+// Order-pay page: an approval opens the payment form of the same order.
+{
+  const p = page();
+  p.window.setTimeout = (f) => { f(); return 0; };
+  Object.assign(p.checkoutBtn.dataset, { orderId: '71', orderKey: 'wc_order_testkey', continue: 'https://shop.test/checkout/order-pay/71/?pay_for_order=true' });
+  // The server found the approval itself: no new session is opened.
+  p.replies.push({ status: 'Approved', sessionId: S1 }, { status: 'Approved', sessionId: S1 });
+  p.click(p.checkoutBtn);
+  await flush(); await flush(); await flush();
+  check(p.requests.length === 2 && p.requests[0].body.order_id === '71' && p.requests[1].url.endsWith('/verify') && p.requests[1].body.sessionId === S1,
+    'order-pay: an approval found by the server is confirmed without another session');
+  check(p.sdk.started.length === 0 && p.window.assigned === 'https://shop.test/checkout/order-pay/71/?pay_for_order=true', 'order-pay: the payment form of the same order opens');
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

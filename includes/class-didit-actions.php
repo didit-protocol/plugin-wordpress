@@ -13,6 +13,7 @@ if (!defined('ABSPATH')) {
 
 final class Didit_Verify_Actions
 {
+  const PLACEMENT_HOOK = 'didit_wc_check_placement';
   const AML_HOOK = 'didit_aml_screen_order';
   const MAX_CONTACT_ATTEMPTS = 5;
 
@@ -27,6 +28,7 @@ final class Didit_Verify_Actions
   {
     add_action('woocommerce_checkout_order_processed', [__CLASS__, 'maybe_schedule_aml'], 20, 1);
     add_action('woocommerce_store_api_checkout_order_processed', [__CLASS__, 'maybe_schedule_aml'], 20, 1);
+    add_action('woocommerce_before_pay_action', [__CLASS__, 'maybe_schedule_draft_aml'], 20, 1);
     add_filter('woocommerce_order_actions', [__CLASS__, 'order_actions'], 10, 1);
     add_action('woocommerce_order_action_didit_aml_screen', [__CLASS__, 'order_action_screen']);
     add_action('woocommerce_order_action_didit_release_hold', [__CLASS__, 'order_action_release']);
@@ -34,6 +36,8 @@ final class Didit_Verify_Actions
     add_action('woocommerce_before_order_object_save', [__CLASS__, 'gate_status_change'], 99, 1);
     add_action('woocommerce_after_order_object_save', [__CLASS__, 'note_gated'], 99, 1);
     add_action('woocommerce_order_status_changed', [__CLASS__, 'enforce_holds'], 21, 4);
+    add_action('woocommerce_order_status_changed', [__CLASS__, 'screen_when_placed'], 22, 3);
+    add_action(self::PLACEMENT_HOOK, [__CLASS__, 'screen_when_placed']);
     add_action('shutdown', [__CLASS__, 'release_gate_locks']);
 
     // Both hooks fire only after WooCommerce's own order-detail checks passed: the classic
@@ -96,22 +100,82 @@ final class Didit_Verify_Actions
   {
     $order = is_object($order) ? $order : wc_get_order($order);
     if (!$order || !get_option('didit_aml_enabled', false) || !get_option('didit_api_key', '')
-      || $order->get_meta('_didit_aml_requested')
+      || !in_array((string) $order->get_meta('_didit_aml_requested'), ['', self::WAITS], true)
       || (float) $order->get_total() < (float) get_option('didit_aml_threshold', 0)
       || '' === self::billing_name($order)) {
       return;
     }
-    $order->update_meta_data('_didit_aml_requested', 'yes');
+    // WooCommerce or the gateway can still refuse a draft: the hold is recorded now, the
+    // billed screening waits until the order is placed.
+    $draft = $order->has_status('checkout-draft');
+    $order->update_meta_data('_didit_aml_requested', $draft ? self::WAITS : 'yes');
     if (get_option('didit_aml_hold', false)) {
       // Recorded before payment, so WooCommerce never moves the order to processing or
       // completed (and never sends those emails) while the screening is still running.
       self::add_hold_reason($order, 'aml', 'pending');
     }
     $order->save();
+    if (!$draft) {
+      self::enqueue_screening((int) $order->get_id());
+    }
+  }
+
+  private static function enqueue_screening(int $order_id)
+  {
     if (function_exists('as_enqueue_async_action')) {
-      as_enqueue_async_action(self::AML_HOOK, [$order->get_id()], 'didit-verify');
+      as_enqueue_async_action(self::AML_HOOK, [$order_id], 'didit-verify');
     } else {
-      wp_schedule_single_event(time(), self::AML_HOOK, [$order->get_id()]);
+      wp_schedule_single_event(time(), self::AML_HOOK, [$order_id]);
+    }
+  }
+
+  /** Meta value of a request that waits until its draft order is placed. */
+  const WAITS = 'draft';
+
+  /** A draft order was placed: the screening it waited for starts, once. */
+  public static function screen_when_placed($order_id, $from = '', $to = '')
+  {
+    if (self::claim_when_placed((int) $order_id, (string) $to, '_didit_aml_requested')) {
+      self::enqueue_screening((int) $order_id);
+    }
+  }
+
+  /**
+   * Whether the request in $key waited for this order to be placed and starts now. Read
+   * and marked under the order's lock, so it starts once however many requests place it.
+   */
+  public static function claim_when_placed(int $order_id, string $to, string $key): bool
+  {
+    $unplaced = ['checkout-draft', 'failed', 'cancelled', 'refunded', 'trash'];
+    if (in_array($to, $unplaced, true)) {
+      return false;
+    }
+    $order = wc_get_order($order_id);
+    if (!$order || self::WAITS !== $order->get_meta($key)) {
+      return false;
+    }
+    $claimed = Didit_Verify_Lock::with(self::order_lock($order_id), function () use ($order_id, $key, $unplaced) {
+      $order = self::fresh_order($order_id);
+      if (!$order || self::WAITS !== $order->get_meta($key) || $order->has_status($unplaced)) {
+        return false;
+      }
+      $order->update_meta_data($key, 'yes');
+      $order->save();
+      $saved = self::fresh_order($order_id);
+      return $saved && 'yes' === $saved->get_meta($key) ? true : null;
+    }, null, 200);
+    // A busy lock or an unfinished save: check placement again, still under the lock.
+    if (null === $claimed && function_exists('wp_schedule_single_event')) {
+      wp_schedule_single_event(time() + MINUTE_IN_SECONDS, self::PLACEMENT_HOOK, [$order_id]);
+    }
+    return true === $claimed;
+  }
+
+  /** Screen a draft order paid on the order-pay page like one placed at checkout. */
+  public static function maybe_schedule_draft_aml($order)
+  {
+    if ($order->has_status('checkout-draft') && 0 === wc_notice_count('error')) {
+      self::maybe_schedule_aml($order);
     }
   }
 
@@ -175,6 +239,31 @@ final class Didit_Verify_Actions
     if (!$order || 'yes' !== $order->get_meta('_didit_aml_requested')) {
       return;
     }
+    if (!$manual && $order->has_status('checkout-draft')) {
+      // Not placed yet, or not any more: wait for it again.
+      $waits = Didit_Verify_Lock::with(self::order_lock((int) $order->get_id()), function () use ($order_id) {
+        $order = self::fresh_order($order_id);
+        if (!$order || !$order->has_status('checkout-draft')) {
+          return false;
+        }
+        if ('yes' === $order->get_meta('_didit_aml_requested')) {
+          $order->update_meta_data('_didit_aml_requested', self::WAITS);
+          $order->save();
+        }
+        return true;
+      }, null, 200);
+      if (null === $waits) {
+        self::retry_screening((int) $order->get_id());
+        return;
+      }
+      if ($waits) {
+        return;
+      }
+      $order = self::fresh_order($order_id);
+      if (!$order || 'yes' !== $order->get_meta('_didit_aml_requested')) {
+        return;
+      }
+    }
     if (!$manual && (!get_option('didit_aml_enabled', false)
       || (float) $order->get_total() < (float) get_option('didit_aml_threshold', 0))) {
       Didit_Verify_Lock::with(self::order_lock((int) $order->get_id()), function () use ($order_id) {
@@ -216,11 +305,16 @@ final class Didit_Verify_Actions
     }, false, 200);
     if (!$written) {
       // The same idempotency key returns this screening again without a second charge.
-      if (function_exists('as_schedule_single_action')) {
-        as_schedule_single_action(time() + MINUTE_IN_SECONDS, self::AML_HOOK, [$order_id], 'didit-verify');
-      } elseif (function_exists('wp_schedule_single_event')) {
-        wp_schedule_single_event(time() + MINUTE_IN_SECONDS, self::AML_HOOK, [$order_id]);
-      }
+      self::retry_screening($order_id);
+    }
+  }
+
+  private static function retry_screening(int $order_id)
+  {
+    if (function_exists('as_schedule_single_action')) {
+      as_schedule_single_action(time() + MINUTE_IN_SECONDS, self::AML_HOOK, [$order_id], 'didit-verify');
+    } elseif (function_exists('wp_schedule_single_event')) {
+      wp_schedule_single_event(time() + MINUTE_IN_SECONDS, self::AML_HOOK, [$order_id]);
     }
   }
 

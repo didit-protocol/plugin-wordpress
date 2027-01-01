@@ -29,6 +29,7 @@ function get_post_meta($id, $key, $single = true) { return $GLOBALS['didit_test_
 function wp_get_post_parent_id($id) { return 0; }
 function has_term($terms, $taxonomy, $id) { return (bool) array_intersect((array) $terms, $GLOBALS['didit_test_terms'][$id] ?? []); }
 function wc_add_notice($message, $type = 'success') { $GLOBALS['didit_test_notices'][] = [$type, $message]; }
+function wc_notice_count($type = '') { return count(array_filter($GLOBALS['didit_test_notices'], function ($notice) use ($type) { return '' === $type || $type === $notice[0]; })); }
 function wc_get_order($id) { return is_object($id) ? $id : ($GLOBALS['didit_test_orders'][(int) $id] ?? false); }
 function as_enqueue_async_action($hook, $args = [], $group = '') { $GLOBALS['didit_test_scheduled'][] = [$hook, $args]; }
 function site_url($path = '', $scheme = null) { return 'https://example.test/' . ltrim($path, '/'); }
